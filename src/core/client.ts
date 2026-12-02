@@ -53,6 +53,7 @@ import {
   getLastConversationIdRpc,
   getNotebookRpc,
   getShareStatusRpc,
+  getSourceContentRpc,
   getSourceGuideRpc,
   importResearchSourcesRpc,
   listNotebooksRpc,
@@ -606,6 +607,21 @@ export class NotebookAssistantClient {
     );
   }
 
+  async getSourceContent(sourceId: string, notebookOrAlias?: string) {
+    const notebookId = notebookOrAlias
+      ? this.resolveNotebookId(notebookOrAlias)
+      : undefined;
+    return this.withAutoRecovery((w) =>
+      getSourceContentRpc(
+        this.http,
+        w,
+        this.schemaRegistry,
+        sourceId,
+        notebookId,
+      ),
+    );
+  }
+
   async checkSourceFreshness(sourceId: string) {
     return this.withAutoRecovery((w) =>
       checkSourceFreshnessRpc(this.http, w, this.schemaRegistry, sourceId),
@@ -625,6 +641,7 @@ export class NotebookAssistantClient {
     queryText: string,
     options: {
       sourceIds?: string[];
+      noteIds?: string[];
       conversationId?: string;
       continueLast?: boolean;
       includeThinking?: boolean;
@@ -648,6 +665,7 @@ export class NotebookAssistantClient {
       (w) =>
         queryNotebookRpc(this.http, w, this.schemaRegistry, id, queryText, {
           sourceIds: options.sourceIds,
+          noteIds: options.noteIds,
           conversationId: cid,
           includeThinking: options.includeThinking,
           timeoutMs: options.timeoutMs,
@@ -687,9 +705,14 @@ export class NotebookAssistantClient {
 
   async deleteChatHistory(notebookOrAlias: string) {
     const id = this.resolveNotebookId(notebookOrAlias);
-    return this.withAutoRecovery((w) =>
+    const res = await this.withAutoRecovery((w) =>
       deleteChatHistoryRpc(this.http, w, this.schemaRegistry, id),
     );
+    await this.localNotebooks.upsert({
+      notebookId: id,
+      lastConversationId: null,
+    });
+    return res;
   }
 
   // --- Research ---
@@ -905,17 +928,23 @@ export class NotebookAssistantClient {
           found.status === "completed" &&
           (input.saveMedia || input.outputPath || input.outputDir)
         ) {
-          const download = await this.downloadStudioArtifact(
-            id,
-            found.artifactId,
-            {
-              outputDir: input.outputDir,
-              outputPath: input.outputPath,
-              artifact: found,
-            },
-          ).catch(() => null);
-          if (download) {
+          try {
+            const download = await this.downloadStudioArtifact(
+              id,
+              found.artifactId,
+              {
+                outputDir: input.outputDir,
+                outputPath: input.outputPath,
+                artifact: found,
+              },
+            );
             return { ...found, localPath: download.localPath, download };
+          } catch (dlErr) {
+            return {
+              ...found,
+              downloadError:
+                dlErr instanceof Error ? dlErr.message : String(dlErr),
+            };
           }
         }
         return found;
@@ -952,6 +981,19 @@ export class NotebookAssistantClient {
       .replace(/\s+/g, "-")
       .slice(0, 64);
 
+    const resolveMediaDownloadUrl = (rawUrl: string): string => {
+      if (this.accountIndex <= 0) return rawUrl;
+      try {
+        const u = new URL(rawUrl);
+        if (!u.searchParams.has("authuser")) {
+          u.searchParams.set("authuser", String(this.accountIndex));
+        }
+        return u.toString();
+      } catch {
+        return rawUrl;
+      }
+    };
+
     if (artifact.mediaUrl) {
       const dest =
         options.outputPath ??
@@ -961,11 +1003,16 @@ export class NotebookAssistantClient {
         );
       return this.withAutoRecovery(
         () =>
-          downloadNotebookMediaUrl(this.http, artifact.mediaUrl!, dest, {
-            artifactType: artifact.type,
-            timeoutMs: options.timeoutMs,
-            signal: options.signal,
-          }),
+          downloadNotebookMediaUrl(
+            this.http,
+            resolveMediaDownloadUrl(artifact.mediaUrl!),
+            dest,
+            {
+              artifactType: artifact.type,
+              timeoutMs: options.timeoutMs,
+              signal: options.signal,
+            },
+          ),
         { idempotent: true },
       );
     }
@@ -982,6 +1029,38 @@ export class NotebookAssistantClient {
     }
 
     const interactive = await this.getArtifactContent(id, artifactId);
+    if (interactive.mediaUrl) {
+      const dest =
+        options.outputPath ??
+        path.join(
+          options.outputDir ?? getDownloadsDir(),
+          `${safeName}-${artifactId.slice(0, 8)}`,
+        );
+      return this.withAutoRecovery(
+        () =>
+          downloadNotebookMediaUrl(
+            this.http,
+            resolveMediaDownloadUrl(interactive.mediaUrl!),
+            dest,
+            {
+              artifactType: artifact.type,
+              timeoutMs: options.timeoutMs,
+              signal: options.signal,
+            },
+          ),
+        { idempotent: true },
+      );
+    }
+    if (interactive.content) {
+      const ext = inferExtensionFromMime("text/markdown", artifact.type);
+      const dest =
+        options.outputPath ??
+        path.join(
+          options.outputDir ?? getDownloadsDir(),
+          `${safeName}-${artifactId.slice(0, 8)}${ext}`,
+        );
+      return writeTextArtifactFile(dest, interactive.content, "text/markdown");
+    }
     if (interactive.html) {
       const dest =
         options.outputPath ??
@@ -1146,9 +1225,28 @@ export class NotebookAssistantClient {
     noteId: string,
   ): Promise<void> {
     const id = this.resolveNotebookId(notebookOrAlias);
-    await this.withAutoRecovery((w) =>
-      deleteNoteOrMindMapRpc(this.http, w, this.schemaRegistry, id, noteId),
-    );
+    await this.withAutoRecovery(async (w) => {
+      const studioArtifacts = await pollStudioStatusRpc(
+        this.http,
+        w,
+        this.schemaRegistry,
+        id,
+      ).catch(() => [] as StudioArtifactInfo[]);
+      const isStudioMindMap = studioArtifacts.some(
+        (a) => a.artifactId === noteId && a.type === "mind_map",
+      );
+      if (isStudioMindMap) {
+        await deleteStudioArtifactRpc(
+          this.http,
+          w,
+          this.schemaRegistry,
+          id,
+          noteId,
+        );
+        return;
+      }
+      await deleteNoteOrMindMapRpc(this.http, w, this.schemaRegistry, id, noteId);
+    });
   }
 
   // --- Sharing ---

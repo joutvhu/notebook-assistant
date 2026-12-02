@@ -163,20 +163,35 @@ async function waitForDebuggerPort(
   });
 }
 
-async function getPageTarget(port: number): Promise<CdpTarget> {
-  const res = await fetch(`http://127.0.0.1:${port}/json/list`);
-  const list = (await res.json()) as CdpTarget[];
-  const page =
-    list.find(
-      (t) =>
-        t.type === "page" &&
-        (t.url.includes("notebook.google.com") ||
-          t.url.includes("notebooklm.google.com")),
-    ) ?? list.find((t) => t.type === "page");
-  if (!page?.webSocketDebuggerUrl) {
-    throw new Error("No debuggable page target exposed by browser");
+async function getPageTarget(
+  port: number,
+  timeoutMs = 8_000,
+): Promise<CdpTarget> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
+      if (res.ok) {
+        const list = (await res.json()) as CdpTarget[];
+        const page =
+          list.find(
+            (t) =>
+              t.type === "page" &&
+              (t.url.includes("notebook.google.com") ||
+                t.url.includes("notebooklm.google.com")),
+          ) ?? list.find((t) => t.type === "page");
+        if (page?.webSocketDebuggerUrl) {
+          return page;
+        }
+      }
+    } catch {
+      // retry until DevTools target list is ready
+    }
+    if (Date.now() >= deadline) {
+      throw new Error("No debuggable page target exposed by browser");
+    }
+    await sleep(250);
   }
-  return page;
 }
 
 function buildNotebookStartUrl(accountIndex?: number): string {

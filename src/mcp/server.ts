@@ -81,7 +81,7 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
     {
       title: "List or Inspect Notebooks & Sources",
       description:
-        "Read-only NotebookLM inspector. Omit `notebook` and `sourceId` to list all notebooks. Pass `notebook` (UUID or local alias) with optional `view` (`overview` | `summary` | `prompts` | `notes` | `mind_maps` | `studio` | `chat_history` | `share`) to inspect details. Pass `sourceId` with `sourceView` (`guide` | `freshness`) to inspect a source.",
+        "Read-only NotebookLM inspector. Omit `notebook` and `sourceId` to list all notebooks. Pass `notebook` (UUID or local alias) with optional `view` (`overview` | `summary` | `prompts` | `notes` | `mind_maps` | `studio` | `chat_history` | `share`) to inspect details. Pass `sourceId` with `sourceView` (`guide` | `freshness` | `content`) to inspect a source.",
       inputSchema: {
         notebook: z
           .string()
@@ -105,9 +105,9 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           .string()
           .min(1)
           .optional()
-          .describe("Source ID to inspect guide or Drive freshness"),
+          .describe("Source ID to inspect guide, content, or Drive freshness"),
         sourceView: z
-          .enum(["guide", "freshness"])
+          .enum(["guide", "freshness", "content"])
           .optional()
           .describe("Source inspection view (default: guide)"),
         surface: z
@@ -152,6 +152,15 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           if (sourceView === "freshness") {
             const freshness = await client.checkSourceFreshness(sourceId);
             return toJsonResult({ sourceId, freshness });
+          }
+          if (sourceView === "content") {
+            const sourceContent = await client.getSourceContent(
+              sourceId,
+              notebook,
+            );
+            return toJsonResult(
+              sourceContent as unknown as Record<string, unknown>,
+            );
           }
           const guide = await client.getSourceGuide(sourceId);
           return toJsonResult({ sourceId, guide });
@@ -425,7 +434,9 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
         filePath: z
           .string()
           .optional()
-          .describe("Local file path for `add_file` (.pdf, .txt, .md, code files)"),
+          .describe(
+            "Local file path for `add_file` (.pdf, images, audio, video, .docx/.pptx/.xlsx/.epub, .txt, .md, code files)",
+          ),
         documentId: z
           .string()
           .optional()
@@ -531,7 +542,13 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
         sourceIds: z
           .array(z.string().min(1))
           .optional()
-          .describe("Optional subset of source IDs to ground the answer"),
+          .describe(
+            "Optional subset of source IDs (also supports `note:<id>`) to ground the answer",
+          ),
+        noteIds: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Optional note IDs to include as grounded context"),
         conversationId: z
           .string()
           .optional()
@@ -562,6 +579,7 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
       try {
         const res = await client.query(args.notebook, args.query, {
           sourceIds: args.sourceIds,
+          noteIds: args.noteIds,
           conversationId: args.conversationId,
           continueLast: args.continueLast,
           includeThinking: args.includeThinking,

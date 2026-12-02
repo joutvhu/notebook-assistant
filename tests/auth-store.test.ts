@@ -110,6 +110,18 @@ test("LocalNotebookStore resolves aliases uniquely", async () => {
 
     assert.equal(store.resolveNotebookId("research"), "nb-uuid-2");
     assert.equal(store.get("nb-uuid-1")?.alias, undefined);
+
+    await store.upsert({
+      notebookId: "nb-uuid-1",
+      lastConversationId: "conv-123",
+    });
+    assert.equal(store.get("nb-uuid-1")?.lastConversationId, "conv-123");
+    await store.upsert({
+      notebookId: "nb-uuid-1",
+      lastConversationId: null,
+    });
+    assert.equal(store.get("nb-uuid-1")?.lastConversationId, undefined);
+
     assert.equal(await store.remove("nb-uuid-2"), true);
     assert.equal(store.resolveNotebookId("research"), "research");
   } finally {

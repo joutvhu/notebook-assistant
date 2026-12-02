@@ -72,7 +72,7 @@ export class LocalNotebookStore {
     notebookId: string;
     alias?: string;
     title?: string;
-    lastConversationId?: string;
+    lastConversationId?: string | null;
     incrementQuery?: boolean;
   }): Promise<LocalNotebookRecord> {
     return withFileLock(this.lockName, async () => {
@@ -91,12 +91,18 @@ export class LocalNotebookStore {
         }
       }
 
+      const resolvedConversationId =
+        input.lastConversationId === null
+          ? undefined
+          : (input.lastConversationId ?? existing?.lastConversationId);
+
       const next: LocalNotebookRecord = {
         notebookId: input.notebookId,
         alias: input.alias ?? existing?.alias,
         title: input.title ?? existing?.title,
-        lastConversationId:
-          input.lastConversationId ?? existing?.lastConversationId,
+        ...(resolvedConversationId
+          ? { lastConversationId: resolvedConversationId }
+          : {}),
         queryCount:
           (existing?.queryCount ?? 0) + (input.incrementQuery ? 1 : 0),
         createdAt: existing?.createdAt ?? now,

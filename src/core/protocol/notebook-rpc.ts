@@ -70,6 +70,15 @@ export interface StudioArtifactInfo {
   status: string;
   content: string | null;
   mediaUrl: string | null;
+  mediaUrls?: string[];
+}
+
+export interface SourceContentResult {
+  sourceId: string;
+  title: string;
+  header?: string;
+  content: string | null;
+  raw?: unknown;
 }
 
 export interface NoteRecord {
@@ -590,6 +599,164 @@ export async function extractLocalFileText(filePath: string): Promise<{
   );
 }
 
+const NATIVE_UPLOAD_EXT_WIRE_TYPE: Record<string, number | undefined> = {
+  ".pdf": 3,
+  ".csv": 16,
+  ".png": 13,
+  ".jpg": 13,
+  ".jpeg": 13,
+  ".webp": 13,
+  ".gif": 13,
+  ".bmp": 13,
+  ".heic": 13,
+  ".avif": 13,
+  ".mp3": 10,
+  ".wav": 10,
+  ".m4a": 10,
+  ".aac": 10,
+  ".ogg": 10,
+  ".flac": 10,
+  ".opus": 10,
+  ".wma": 10,
+  ".mp4": 25,
+  ".mov": 25,
+  ".webm": 25,
+  ".mkv": 25,
+  ".avi": 25,
+  ".docx": undefined,
+  ".pptx": undefined,
+  ".xlsx": undefined,
+  ".epub": undefined,
+  ".rtf": undefined,
+  ".odt": undefined,
+};
+
+function extractTentativeSourceId(result: unknown): string {
+  if (!Array.isArray(result)) return "";
+  // r3a parses field 3 (result[2]) -> array of TentativeOrFailedSource rows
+  const candidates = Array.isArray(result[2]) ? result[2] : result;
+  for (const row of candidates) {
+    if (!Array.isArray(row)) continue;
+    const sourceObj = Array.isArray(row[0]) ? row[0] : row;
+    const idHolder = Array.isArray(sourceObj[0]) ? sourceObj[0][0] : sourceObj[0];
+    if (typeof idHolder === "string" && idHolder) {
+      return idHolder;
+    }
+  }
+  return extractAddedSourceId(result);
+}
+
+export async function addTentativeSourcesRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  notebookId: string,
+  files: Array<{ name: string; wireSourceType?: number }>,
+): Promise<string[]> {
+  if (files.length === 0) return [];
+  const entries = files.map((f) =>
+    f.wireSourceType !== undefined ? [f.name, f.wireSourceType] : [f.name],
+  );
+  const result = await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "AddTentativeSources",
+    [entries, notebookId, templateBlock()],
+    { sourcePath: `/notebook/${notebookId}`, timeoutMs: SOURCE_ADD_TIMEOUT_MS },
+  );
+  const sourceIds: string[] = [];
+  if (Array.isArray(result)) {
+    const candidates = Array.isArray(result[2]) ? result[2] : result;
+    for (const row of candidates) {
+      if (!Array.isArray(row)) continue;
+      const sourceObj = Array.isArray(row[0]) ? row[0] : row;
+      const idHolder = Array.isArray(sourceObj[0])
+        ? sourceObj[0][0]
+        : sourceObj[0];
+      if (typeof idHolder === "string" && idHolder) {
+        sourceIds.push(idHolder);
+      }
+    }
+  }
+  if (sourceIds.length === 0) {
+    const single = extractTentativeSourceId(result);
+    if (single) sourceIds.push(single);
+  }
+  return sourceIds;
+}
+
+export async function uploadScottyFile(
+  http: BrowserHttpClient,
+  notebookId: string,
+  sourceId: string,
+  fileName: string,
+  bytes: Uint8Array,
+  accountIndex = 0,
+): Promise<void> {
+  const startUrl = `${NOTEBOOKLM_BASE_URL}/upload/_/?authuser=${accountIndex}`;
+  const metadata = JSON.stringify({
+    PROJECT_ID: notebookId,
+    SOURCE_NAME: fileName,
+    SOURCE_ID: sourceId,
+  });
+
+  const startRes = await http.request(startUrl, {
+    method: "POST",
+    headers: {
+      "x-goog-upload-protocol": "resumable",
+      "x-goog-upload-command": "start",
+      "x-goog-upload-header-content-length": String(bytes.byteLength),
+      "x-goog-authuser": String(accountIndex),
+      "content-type": "application/json",
+      origin: NOTEBOOKLM_BASE_URL,
+      referer: `${NOTEBOOKLM_BASE_URL}/notebook/${notebookId}`,
+    },
+    body: metadata,
+    timeoutMs: SOURCE_ADD_TIMEOUT_MS,
+  });
+
+  const uploadUrl = startRes.headers.get("x-goog-upload-url");
+  await startRes.text().catch(() => {});
+
+  if (startRes.status === 401 || startRes.status === 403) {
+    throw new AuthRequiredError(
+      `Scotty upload start rejected with HTTP ${startRes.status}.`,
+    );
+  }
+  if (!startRes.ok || !uploadUrl) {
+    throw new Error(
+      `Scotty upload start failed (HTTP ${startRes.status}, missing X-Goog-Upload-URL).`,
+    );
+  }
+
+  const finalizeRes = await http.request(uploadUrl, {
+    method: "POST",
+    headers: {
+      "x-goog-upload-command": "upload, finalize",
+      "x-goog-upload-offset": "0",
+      "x-goog-authuser": String(accountIndex),
+      "content-type": "application/octet-stream",
+      origin: NOTEBOOKLM_BASE_URL,
+      referer: `${NOTEBOOKLM_BASE_URL}/notebook/${notebookId}`,
+    },
+    body: bytes,
+    timeoutMs: SOURCE_ADD_TIMEOUT_MS,
+  });
+
+  const finalizeText = await finalizeRes.text().catch(() => "");
+  if (finalizeRes.status === 401 || finalizeRes.status === 403) {
+    throw new AuthRequiredError(
+      `Scotty upload finalize rejected with HTTP ${finalizeRes.status}.`,
+    );
+  }
+  if (!finalizeRes.ok) {
+    throw new Error(
+      `Scotty upload finalize failed (HTTP ${finalizeRes.status}): ${finalizeText.slice(0, 200)}`,
+    );
+  }
+}
+
 export async function addLocalFileSourceRpc(
   http: BrowserHttpClient,
   wiz: WizBootstrapData,
@@ -597,8 +764,116 @@ export async function addLocalFileSourceRpc(
   notebookId: string,
   filePath: string,
 ): Promise<string> {
+  const absPath = path.resolve(filePath);
+  if (!fs.existsSync(absPath)) {
+    throw new Error(`File not found: ${filePath}`);
+  }
+  const ext = path.extname(absPath).toLowerCase();
+  const fileName = path.basename(absPath);
+
+  if (ext in NATIVE_UPLOAD_EXT_WIRE_TYPE) {
+    const bytes = fs.readFileSync(absPath);
+    if (bytes.byteLength === 0) {
+      throw new Error(`File is empty: ${filePath}`);
+    }
+    const wireSourceType = NATIVE_UPLOAD_EXT_WIRE_TYPE[ext];
+    const ids = await addTentativeSourcesRpc(http, wiz, schema, notebookId, [
+      { name: fileName, wireSourceType },
+    ]);
+    const sourceId = ids[0];
+    if (!sourceId) {
+      throw new Error(
+        `AddTentativeSources did not return a source ID for "${fileName}".`,
+      );
+    }
+    await uploadScottyFile(
+      http,
+      notebookId,
+      sourceId,
+      fileName,
+      bytes,
+      wiz.accountIndex,
+    );
+    return sourceId;
+  }
+
   const { title, content } = await extractLocalFileText(filePath);
   return addTextSourceRpc(http, wiz, schema, notebookId, title, content);
+}
+
+function extractStringsFromNestedArray(node: unknown): string | null {
+  const parts: string[] = [];
+  const visit = (cur: unknown) => {
+    if (typeof cur === "string") {
+      const t = cur.trim();
+      if (t) parts.push(t);
+      return;
+    }
+    if (Array.isArray(cur)) {
+      for (const item of cur) visit(item);
+    }
+  };
+  // Es richdoc shape: [ [elements, annotations], ..., objects ] -> prefer body elements at node[0][0]
+  if (
+    Array.isArray(node) &&
+    Array.isArray(node[0]) &&
+    Array.isArray(node[0][0])
+  ) {
+    visit(node[0][0]);
+  } else {
+    visit(node);
+  }
+  return parts.length > 0 ? parts.join("\n") : null;
+}
+
+export async function getSourceContentRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  sourceId: string,
+  notebookId?: string,
+): Promise<SourceContentResult> {
+  const result = await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "GetSource",
+    [[sourceId], [2], templateBlock()],
+    notebookId ? { sourcePath: `/notebook/${notebookId}` } : {},
+  );
+
+  if (!Array.isArray(result)) {
+    return { sourceId, title: "Untitled", content: null, raw: result };
+  }
+
+  const srcMeta = Array.isArray(result[0]) ? result[0] : null;
+  const title =
+    srcMeta && typeof srcMeta[1] === "string" && srcMeta[1]
+      ? srcMeta[1]
+      : "Untitled";
+
+  let header: string | undefined;
+  let content: string | null = null;
+
+  // Oneof content in Uoc: field 2 (result[1]) plainText, field 3 (result[2]) text/url, field 4 (result[3]) richDoc
+  if (Array.isArray(result[1])) {
+    const plain = result[1] as unknown[];
+    if (typeof plain[0] === "string" && plain[0]) header = plain[0];
+    if (typeof plain[1] === "string") content = plain[1];
+  } else if (typeof result[2] === "string") {
+    content = result[2];
+  } else if (result[3] !== undefined && result[3] !== null) {
+    const extracted = extractStringsFromNestedArray(result[3]);
+    if (extracted) content = extracted;
+  }
+
+  return {
+    sourceId,
+    title,
+    ...(header ? { header } : {}),
+    content,
+    ...(content === null ? { raw: result } : {}),
+  };
 }
 
 export async function deleteSourceRpc(
@@ -684,10 +959,24 @@ export function parseStreamingQueryResponse(rawData: string): {
         continue;
       }
       const errArr = item[5];
-      if (Array.isArray(errArr) && errArr.includes(16)) {
-        throw new AuthRequiredError(
-          "NotebookLM query error 16: session authentication expired.",
-        );
+      if (Array.isArray(errArr) && errArr.length > 0) {
+        const code =
+          typeof errArr[0] === "number"
+            ? errArr[0]
+            : typeof errArr[0] === "string" && /^\d+$/.test(errArr[0])
+              ? Number(errArr[0])
+              : undefined;
+        if (code === 16) {
+          throw new AuthRequiredError(
+            "NotebookLM query error 16: session authentication expired.",
+          );
+        }
+        if (code !== undefined) {
+          throw new NotebookRpcError(
+            code,
+            `NotebookLM query failed with error code ${code}`,
+          );
+        }
       }
 
       const innerJsonStr = item[2];
@@ -742,20 +1031,43 @@ export async function queryNotebookRpc(
   queryText: string,
   options: {
     sourceIds?: string[];
+    noteIds?: string[];
     conversationId?: string;
     includeThinking?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
   } = {},
 ): Promise<QueryResult> {
-  let sourceIds = options.sourceIds;
-  if (!sourceIds || sourceIds.length === 0) {
+  const explicitSourceIds = options.sourceIds ?? [];
+  const explicitNoteIds = options.noteIds ?? [];
+  let sourceIds = [...explicitSourceIds];
+  const noteIds: string[] = [];
+
+  // Support `note:<id>` inline syntax inside `sourceIds`
+  const plainSourceIds: string[] = [];
+  for (const id of sourceIds) {
+    if (id.startsWith("note:")) {
+      const nid = id.slice(5);
+      if (nid && !noteIds.includes(nid)) noteIds.push(nid);
+    } else {
+      plainSourceIds.push(id);
+    }
+  }
+  for (const nid of explicitNoteIds) {
+    if (nid && !noteIds.includes(nid)) noteIds.push(nid);
+  }
+  sourceIds = plainSourceIds;
+
+  if (sourceIds.length === 0 && noteIds.length === 0) {
     const detail = await getNotebookRpc(http, wiz, schema, notebookId);
     sourceIds = detail.sources.map((s) => s.id);
   }
 
   const cid = options.conversationId || randomUUID();
-  const sourcesPayload = sourceIds.map((id) => [[id]]);
+  const sourcesPayload: unknown[] = [
+    ...sourceIds.map((id) => [[id]]),
+    ...noteIds.map((id) => [null, null, null, [id]]),
+  ];
   const params = [sourcesPayload, queryText, null, [2, null, [1]], cid];
   const fReq = JSON.stringify([null, JSON.stringify(params)]);
   const bodyParts = [`f.req=${encodeURIComponent(fReq)}`];
@@ -826,7 +1138,10 @@ export async function queryNotebookRpc(
     ...(options.includeThinking && parsed.thinking
       ? { thinking: parsed.thinking }
       : {}),
-    sourceIdsUsed: sourceIds,
+    sourceIdsUsed: [
+      ...sourceIds,
+      ...noteIds.map((id) => `note:${id}`),
+    ],
   };
 }
 
@@ -1393,6 +1708,129 @@ export function resolveStudioArtifactType(item: unknown[]): string {
   return typeMap[typeCode] ?? "unknown";
 }
 
+function isHttpUrl(val: unknown): val is string {
+  return typeof val === "string" && /^https?:\/\//i.test(val.trim());
+}
+
+function pickMediaFromList(entries: unknown): {
+  primary: string | null;
+  all: string[];
+} {
+  if (!Array.isArray(entries)) return { primary: null, all: [] };
+  const all: string[] = [];
+  let preferred: string | null = null;
+  for (const entry of entries) {
+    if (!Array.isArray(entry)) continue;
+    const url = isHttpUrl(entry[0]) ? entry[0].trim() : null;
+    if (!url) continue;
+    all.push(url);
+    const mediaType = entry[1];
+    // type 4 is direct downloadable audio/video stream in NotebookLM Dt entries
+    if (mediaType === 4 && !preferred) {
+      preferred = url;
+    }
+  }
+  return { primary: preferred ?? all[0] ?? null, all };
+}
+
+export function extractStudioArtifactPayload(
+  type: string,
+  item: unknown[],
+): {
+  content: string | null;
+  mediaUrl: string | null;
+  mediaUrls: string[];
+} {
+  let content: string | null =
+    Array.isArray(item[7]) && typeof item[7][0] === "string"
+      ? item[7][0]
+      : null;
+  let mediaUrl: string | null =
+    typeof item[8] === "string" && item[8] ? item[8] : null;
+  const mediaUrls: string[] = [];
+  if (mediaUrl) mediaUrls.push(mediaUrl);
+
+  if (type === "audio" && Array.isArray(item[6])) {
+    const audio = item[6] as unknown[];
+    const dt = pickMediaFromList(audio[5]);
+    const fallback = isHttpUrl(audio[2])
+      ? audio[2].trim()
+      : isHttpUrl(audio[3])
+        ? audio[3].trim()
+        : null;
+    const chosen = dt.primary ?? fallback;
+    if (chosen && !mediaUrl) mediaUrl = chosen;
+    for (const u of dt.all) {
+      if (!mediaUrls.includes(u)) mediaUrls.push(u);
+    }
+    if (fallback && !mediaUrls.includes(fallback)) mediaUrls.push(fallback);
+  } else if (type === "video" && Array.isArray(item[8])) {
+    const video = item[8] as unknown[];
+    const dt = pickMediaFromList(video[4]);
+    const fallback = isHttpUrl(video[1]) ? video[1].trim() : null;
+    const chosen = dt.primary ?? fallback;
+    if (chosen && !mediaUrl) mediaUrl = chosen;
+    for (const u of dt.all) {
+      if (!mediaUrls.includes(u)) mediaUrls.push(u);
+    }
+    if (fallback && !mediaUrls.includes(fallback)) mediaUrls.push(fallback);
+  } else if (type === "report" && Array.isArray(item[7])) {
+    const rep = item[7] as unknown[];
+    if (!content && rep[2] !== undefined && rep[2] !== null) {
+      content =
+        typeof rep[2] === "string"
+          ? rep[2]
+          : extractStringsFromNestedArray(rep[2]);
+    }
+  } else if (type === "infographic" && Array.isArray(item[14])) {
+    const info = item[14] as unknown[];
+    if (Array.isArray(info[2])) {
+      for (const sec of info[2]) {
+        if (!Array.isArray(sec)) continue;
+        const img = Array.isArray(sec[1]) ? sec[1] : null;
+        const url = img && isHttpUrl(img[0]) ? img[0].trim() : null;
+        if (url && !mediaUrls.includes(url)) mediaUrls.push(url);
+      }
+      if (!mediaUrl && mediaUrls.length > 0) mediaUrl = mediaUrls[0] ?? null;
+    }
+  } else if (type === "slide_deck" && Array.isArray(item[16])) {
+    const slides = item[16] as unknown[];
+    const pdfUrl = isHttpUrl(slides[3]) ? slides[3].trim() : null;
+    const altUrl = isHttpUrl(slides[4]) ? slides[4].trim() : null;
+    if (pdfUrl) {
+      if (!mediaUrl) mediaUrl = pdfUrl;
+      if (!mediaUrls.includes(pdfUrl)) mediaUrls.push(pdfUrl);
+    }
+    if (altUrl) {
+      if (!mediaUrl) mediaUrl = altUrl;
+      if (!mediaUrls.includes(altUrl)) mediaUrls.push(altUrl);
+    }
+    if (Array.isArray(slides[2])) {
+      for (const slide of slides[2]) {
+        if (!Array.isArray(slide)) continue;
+        const img = Array.isArray(slide[0]) ? slide[0] : null;
+        const url = img && isHttpUrl(img[0]) ? img[0].trim() : null;
+        if (url && !mediaUrls.includes(url)) mediaUrls.push(url);
+      }
+      if (!mediaUrl && mediaUrls.length > 0) mediaUrl = mediaUrls[0] ?? null;
+    }
+  } else if (
+    (type === "quiz" || type === "flashcards" || type === "mind_map") &&
+    Array.isArray(item[9])
+  ) {
+    const appNode = item[9] as unknown[];
+    if (!content && typeof appNode[3] === "string" && appNode[3]) {
+      content = appNode[3];
+    }
+  } else if (type === "data_table" && Array.isArray(item[18])) {
+    if (!content) {
+      content = JSON.stringify(item[18]);
+    }
+  }
+
+  return { content, mediaUrl, mediaUrls };
+}
+
 export async function pollStudioStatusRpc(
   http: BrowserHttpClient,
   wiz: WizBootstrapData,
@@ -1417,19 +1855,19 @@ export async function pollStudioStatusRpc(
     const artifactId = typeof item[0] === "string" ? item[0] : "";
     const title = typeof item[1] === "string" ? item[1] : "";
     const statusCode = item[4];
-    const content =
-      Array.isArray(item[7]) && typeof item[7][0] === "string"
-        ? item[7][0]
-        : null;
-    const mediaUrl = typeof item[8] === "string" ? item[8] : null;
+    const type = resolveStudioArtifactType(item);
+    const extracted = extractStudioArtifactPayload(type, item);
 
     out.push({
       artifactId,
       title,
-      type: resolveStudioArtifactType(item),
+      type,
       status: studioStatusToString(statusCode),
-      content,
-      mediaUrl,
+      content: extracted.content,
+      mediaUrl: extracted.mediaUrl,
+      ...(extracted.mediaUrls.length > 0
+        ? { mediaUrls: extracted.mediaUrls }
+        : {}),
     });
   }
   return out;
@@ -1443,8 +1881,12 @@ export async function getArtifactContentRpc(
   artifactId: string,
 ): Promise<{
   artifactId: string;
+  type?: string;
   html: string | null;
   mindMapTree: string | null;
+  content?: string | null;
+  mediaUrl?: string | null;
+  mediaUrls?: string[];
   raw?: unknown;
 }> {
   const result = await callNotebookRpc(
@@ -1455,14 +1897,40 @@ export async function getArtifactContentRpc(
     [artifactId],
     { sourcePath: `/notebook/${notebookId}` },
   );
-  const node = Array.isArray(result) && Array.isArray(result[0])
-    ? result[0][9]
-    : null;
+  const artifactRow =
+    Array.isArray(result) && Array.isArray(result[0])
+      ? (result[0] as unknown[])
+      : null;
+  const node = artifactRow ? artifactRow[9] : null;
+  const type = artifactRow ? resolveStudioArtifactType(artifactRow) : undefined;
+  const extracted = artifactRow && type
+    ? extractStudioArtifactPayload(type, artifactRow)
+    : { content: null, mediaUrl: null, mediaUrls: [] };
+
   if (Array.isArray(node)) {
     return {
       artifactId,
+      ...(type ? { type } : {}),
       html: typeof node[0] === "string" ? node[0] : null,
       mindMapTree: typeof node[3] === "string" ? node[3] : null,
+      ...(extracted.content ? { content: extracted.content } : {}),
+      ...(extracted.mediaUrl ? { mediaUrl: extracted.mediaUrl } : {}),
+      ...(extracted.mediaUrls.length > 0
+        ? { mediaUrls: extracted.mediaUrls }
+        : {}),
+    };
+  }
+  if (extracted.content || extracted.mediaUrl || extracted.mediaUrls.length > 0) {
+    return {
+      artifactId,
+      ...(type ? { type } : {}),
+      html: null,
+      mindMapTree: null,
+      ...(extracted.content ? { content: extracted.content } : {}),
+      ...(extracted.mediaUrl ? { mediaUrl: extracted.mediaUrl } : {}),
+      ...(extracted.mediaUrls.length > 0
+        ? { mediaUrls: extracted.mediaUrls }
+        : {}),
     };
   }
   return { artifactId, html: null, mindMapTree: null, raw: result };
@@ -1722,17 +2190,24 @@ export async function deleteNoteOrMindMapRpc(
     { sourcePath: `/notebook/${notebookId}` },
   );
   let timestamp: unknown = null;
-  if (Array.isArray(list) && Array.isArray(list[0])) {
-    const match = (list[0] as unknown[]).find(
-      (e) => Array.isArray(e) && e[0] === noteId,
-    ) as unknown[] | undefined;
-    if (
-      match &&
-      Array.isArray(match[1]) &&
-      Array.isArray(match[1][2]) &&
-      match[1][2][2]
-    ) {
-      timestamp = match[1][2][2];
+  if (Array.isArray(list)) {
+    const rows = Array.isArray(list[0]) ? (list[0] as unknown[]) : list;
+    for (const entry of rows) {
+      if (!Array.isArray(entry)) continue;
+      const rowId =
+        typeof entry[0] === "string"
+          ? entry[0]
+          : entry[0] === null &&
+              Array.isArray(entry[1]) &&
+              typeof (entry[1] as unknown[])[0] === "string"
+            ? String((entry[1] as unknown[])[0])
+            : null;
+      if (rowId !== noteId) continue;
+      const details = entry[1];
+      if (Array.isArray(details) && Array.isArray(details[2]) && details[2][2]) {
+        timestamp = details[2][2];
+      }
+      break;
     }
   }
 

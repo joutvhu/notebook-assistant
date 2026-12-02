@@ -60,6 +60,7 @@ export const BASELINE_RPCIDS: Record<string, string> = {
   SuggestPrompts: "otmP3b",
 
   AddSource: "izAoDd",
+  AddTentativeSources: "o4cbdc",
   GetSource: "hizoJc",
   DeleteSource: "tGMBJ",
   SyncDriveSource: "FLmJqe",
@@ -292,9 +293,11 @@ export function extractRpcIdsFromBundle(jsText: string): Record<string, string> 
 
 export function orderBundleUrls(bundleUrls: string[]): string[] {
   // Prioritize `m=_b`, which contains LabsTailwindOrchestrationService RPC descriptors.
+  // Match `m=_b` as a standalone segment so `exm=_b` / `excm=_b` on secondary bundles do not score 0.
+  const isMainBundle = (u: string) => /(?:^|[/?,&])m=_b(?:$|[/?&])/.test(u);
   return [...bundleUrls].sort((a, b) => {
-    const aScore = a.includes("m=_b") ? 0 : a.includes("LabsTailwindUi") ? 1 : 2;
-    const bScore = b.includes("m=_b") ? 0 : b.includes("LabsTailwindUi") ? 1 : 2;
+    const aScore = isMainBundle(a) ? 0 : a.includes("LabsTailwindUi") ? 1 : 2;
+    const bScore = isMainBundle(b) ? 0 : b.includes("LabsTailwindUi") ? 1 : 2;
     return aScore - bScore;
   });
 }

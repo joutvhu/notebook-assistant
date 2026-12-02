@@ -293,7 +293,9 @@ export function createCliProgram(): Command {
 
   srcCmd
     .command("add-file <notebook> <filePath>")
-    .description("Ingest a local .pdf, .md, .txt, or code file as a source")
+    .description(
+      "Upload or ingest a local file (.pdf, image, audio, video, .docx/.pptx/.xlsx/.epub, .md, .txt, code)",
+    )
     .option("--json", "Output JSON")
     .action(async (notebook, filePath, opts, cmd) => {
       const client = new NotebookAssistantClient(getAccountIndex(cmd));
@@ -326,6 +328,20 @@ export function createCliProgram(): Command {
       const client = new NotebookAssistantClient(getAccountIndex(cmd));
       const guide = await client.getSourceGuide(sourceId);
       printOutput({ sourceId, guide }, opts.json);
+    });
+
+  srcCmd
+    .command("read <sourceId>")
+    .description("Read full text content of an existing source")
+    .option("--notebook <notebook>", "Optional notebook ID or alias context")
+    .option("--json", "Output JSON")
+    .action(async (sourceId, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.getSourceContent(sourceId, opts.notebook);
+      printOutput(res, opts.json, () => {
+        if (res.header) console.log(`# ${res.header}\n`);
+        console.log(res.content ?? "(no plain-text content returned)");
+      });
     });
 
   srcCmd
@@ -377,7 +393,8 @@ export function createCliProgram(): Command {
     .command("ask <notebook> <query>")
     .alias("query")
     .description("Ask a grounded question against notebook sources")
-    .option("-s, --source <ids...>", "Optional source IDs subset")
+    .option("-s, --source <ids...>", "Optional source IDs subset (supports note:<id>)")
+    .option("-n, --note <ids...>", "Optional note IDs to include as context")
     .option("-c, --conversation <id>", "Continue a specific conversationId")
     .option("--continue", "Continue the latest conversation on this notebook", false)
     .option("--thinking", "Include reasoning trace if available", false)
@@ -386,6 +403,7 @@ export function createCliProgram(): Command {
       const client = new NotebookAssistantClient(getAccountIndex(cmd));
       const res = await client.query(notebook, query, {
         sourceIds: opts.source,
+        noteIds: opts.note,
         conversationId: opts.conversation,
         continueLast: Boolean(opts.continue),
         includeThinking: Boolean(opts.thinking),
@@ -521,22 +539,47 @@ export function createCliProgram(): Command {
     .description(
       "Create artifact: audio|video|report|flashcards|quiz|infographic|slide_deck|data_table|mind_map",
     )
+    .option("-s, --source <ids...>", "Optional source IDs subset")
     .option("--lang <code>", "Language code", "en")
     .option("--focus <prompt>", "Focus prompt")
-    .option("--save", "Download completed artifact locally when --wait is set", false)
-    .option("-o, --output <path>", "Explicit output file path")
+    .option("--title <title>", "Title (e.g. for mind_map)")
+    .option("--audio-format <fmt>", "deep_dive | brief | critique | debate")
+    .option("--audio-length <len>", "short | default | long")
+    .option("--video-style <style>", "auto | classic | whiteboard | heritage | paper_craft | watercolor | anime | retro_print | kawaii")
+    .option("--orientation <orient>", "landscape | portrait | square")
+    .option("--quantity <qty>", "fewer | standard | more")
+    .option("--difficulty <diff>", "easy | medium | hard")
+    .option("--no-save-mind-map", "Do not save generated mind_map to the notebook")
+    .option("--save", "Wait and download completed artifact locally", false)
+    .option("-o, --output <path>", "Explicit output file path (implies --wait)")
+    .option("--dir <dir>", "Directory to save downloaded artifact (implies --wait)")
     .option("--wait", "Wait until completion", false)
+    .option("--timeout <ms>", "Polling timeout in milliseconds")
     .option("--json", "Output JSON")
     .action(async (notebook, type, opts, cmd) => {
       const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const saveMedia = Boolean(opts.save || opts.output || opts.dir);
+      const wait = Boolean(opts.wait || saveMedia);
+      const timeoutMs = opts.timeout ? Number.parseInt(opts.timeout, 10) : undefined;
       const res = await client.createStudioArtifact({
         notebook,
         type,
+        sourceIds: opts.source,
         language: opts.lang,
         focusPrompt: opts.focus,
-        saveMedia: Boolean(opts.save || opts.output),
+        title: opts.title,
+        audioFormat: opts.audioFormat,
+        audioLength: opts.audioLength,
+        videoStyle: opts.videoStyle,
+        orientation: opts.orientation,
+        quantity: opts.quantity,
+        difficulty: opts.difficulty,
+        saveMindMap: opts.saveMindMap,
+        saveMedia,
+        outputDir: opts.dir,
         outputPath: opts.output,
-        wait: Boolean(opts.wait),
+        wait,
+        ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
       });
       printOutput(res, opts.json);
     });
