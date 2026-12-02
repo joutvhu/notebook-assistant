@@ -1,0 +1,52 @@
+{
+  "name": "notebook-assistant",
+  "version": "0.1.0",
+  "description": "Browser-free CLI and MCP server for Google Gemini Notebook (NotebookLM): notebooks, sources, grounded Q&A, deep research, studio artifacts, and notes.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "notebook-assistant": "dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:tsc": "tsc",
+    "dev": "tsc --watch",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test tests/*.test.ts",
+    "probe": "npm run build && node dist/index.js",
+    "bump": "npm version patch --no-git-tag-version && npm install",
+    "bump:patch": "npm version patch --no-git-tag-version && npm install",
+    "bump:minor": "npm version minor --no-git-tag-version && npm install",
+    "bump:major": "npm version major --no-git-tag-version && npm install",
+    "local:pack": "node scripts/publish-local.mjs --pack-only",
+    "local:publish": "node scripts/publish-local.mjs",
+    "local:uninstall": "npm uninstall -g notebook-assistant"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "commander": "^14.0.0",
+    "impit": "^0.14.9",
+    "unpdf": "^1.4.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "notebooklm",
+    "gemini-notebook",
+    "google",
+    "ai",
+    "cli"
+  ],
+  "license": "MIT"
+}

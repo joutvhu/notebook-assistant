@@ -1,0 +1,1026 @@
+import fs from "node:fs";
+import {
+  BrowserLoginOptions,
+  loginWithBrowser,
+  refreshCookiesWithBrowserProfile,
+} from "./auth/cdp-browser.js";
+import {
+  CookieStore,
+  parseCookieImport,
+  StoredCookie,
+} from "./auth/cookie-store.js";
+import {
+  rotateGoogleCookies,
+  RotateResult,
+  shouldProactivelyRotate,
+} from "./auth/rotate.js";
+import {
+  BrowserProfileMeta,
+  getBrowserProfileDir,
+  getCookiesPath,
+  getDataDir,
+  getDefaultBrowserProfile,
+  getNotebooksStorePath,
+} from "./config/paths.js";
+import { ProtocolDriftError } from "./protocol/batchexecute.js";
+import {
+  addDriveSourceRpc,
+  addLocalFileSourceRpc,
+  addTextSourceRpc,
+  addUrlSourceRpc,
+  checkSourceFreshnessRpc,
+  configureChatRpc,
+  createNoteRpc,
+  createNotebookRpc,
+  createStudioArtifactRpc,
+  deleteChatHistoryRpc,
+  deleteNoteOrMindMapRpc,
+  deleteNotebookRpc,
+  deleteSourceRpc,
+  deleteStudioArtifactRpc,
+  exportArtifactRpc,
+  generateMindMapRpc,
+  getArtifactContentRpc,
+  getChatHistoryRpc,
+  getLastConversationIdRpc,
+  getNotebookRpc,
+  getShareStatusRpc,
+  getSourceGuideRpc,
+  importResearchSourcesRpc,
+  listNotebooksRpc,
+  listNotesRpc,
+  NotebookDetail,
+  NotebookSourceSummary,
+  NotebookSummary,
+  NoteRecord,
+  pollResearchRpc,
+  pollStudioStatusRpc,
+  queryNotebookRpc,
+  QueryResult,
+  renameArtifactRpc,
+  renameNotebookRpc,
+  renameSourceRpc,
+  ResearchDiscoveredSource,
+  ResearchPollResult,
+  saveMindMapRpc,
+  setNotebookPublicRpc,
+  setNotebookUserPermissionRpc,
+  startResearchRpc,
+  StudioArtifactInfo,
+  suggestPromptsRpc,
+  summarizeNotebookRpc,
+  syncDriveSourceRpc,
+  updateNoteRpc,
+} from "./protocol/notebook-rpc.js";
+import { NotebookSchema, SchemaRegistry } from "./protocol/schema-sync.js";
+import {
+  AuthRequiredError,
+  fetchWizBootstrap,
+  WizBootstrapData,
+} from "./protocol/wiz-bootstrap.js";
+import { LocalNotebookStore } from "./sessions/local-store.js";
+import { BrowserHttpClient } from "./transport/http-client.js";
+
+const CACHE_TTL_MS = 15 * 60 * 1000;
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((r) => setTimeout(r, ms));
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error("Aborted"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason ?? new Error("Aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export interface ProgressEvent {
+  stage: string;
+  message: string;
+  elapsedMs: number;
+}
+
+export interface NotebookAssistantStatus {
+  dataDir: string;
+  browserProfile: BrowserProfileMeta;
+  cookies: ReturnType<CookieStore["summarize"]>;
+  authenticated: boolean;
+  accountIndex: number;
+  buildLabel?: string;
+  locale?: string;
+  schema?: NotebookSchema;
+  rotation?: RotateResult;
+  error?: string;
+}
+
+export class NotebookAssistantClient {
+  readonly cookieStore: CookieStore;
+  readonly http: BrowserHttpClient;
+  readonly schemaRegistry: SchemaRegistry;
+  readonly localNotebooks: LocalNotebookStore;
+
+  private wizCache: WizBootstrapData | null = null;
+  private wizCachedAt = 0;
+  private proactiveRotatePromise: Promise<void> | null = null;
+  private browserRefreshPromise: Promise<boolean> | null = null;
+
+  constructor(private readonly accountIndex = 0) {
+    this.cookieStore = new CookieStore();
+    this.http = new BrowserHttpClient(this.cookieStore);
+    this.schemaRegistry = new SchemaRegistry();
+    this.localNotebooks = new LocalNotebookStore(
+      getNotebooksStorePath(accountIndex),
+      accountIndex > 0 ? `notebooks-store-u${accountIndex}` : "notebooks-store",
+    );
+  }
+
+  resolveNotebookId(notebookOrAlias: string): string {
+    return this.localNotebooks.resolveNotebookId(notebookOrAlias);
+  }
+
+  private invalidateCaches(): void {
+    this.wizCache = null;
+    this.wizCachedAt = 0;
+  }
+
+  private async proactiveRotateOnce(): Promise<void> {
+    if (this.proactiveRotatePromise) return this.proactiveRotatePromise;
+    this.proactiveRotatePromise = rotateGoogleCookies(
+      this.cookieStore,
+      this.http,
+      { ifDueOnly: true },
+    )
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        this.proactiveRotatePromise = null;
+      });
+    return this.proactiveRotatePromise;
+  }
+
+  private async tryBrowserProfileRefresh(
+    mtimeBefore: number,
+  ): Promise<boolean> {
+    if (this.browserRefreshPromise) return this.browserRefreshPromise;
+    this.browserRefreshPromise = (async () => {
+      this.cookieStore.reload();
+      if (this.cookieStore.getFileMtimeMs() > mtimeBefore) {
+        return true;
+      }
+      const cookies = await refreshCookiesWithBrowserProfile({
+        accountIndex: this.accountIndex,
+      });
+      if (!cookies || cookies.length === 0) return false;
+      await this.cookieStore.upsertManyLocked(cookies);
+      this.invalidateCaches();
+      return true;
+    })().finally(() => {
+      this.browserRefreshPromise = null;
+    });
+    return this.browserRefreshPromise;
+  }
+
+  private async ensureBootstrap(force = false): Promise<WizBootstrapData> {
+    if (!force && shouldProactivelyRotate(this.cookieStore)) {
+      await this.proactiveRotateOnce();
+    }
+    if (
+      this.wizCache &&
+      !force &&
+      Date.now() - this.wizCachedAt < CACHE_TTL_MS
+    ) {
+      return this.wizCache;
+    }
+    const summary = this.cookieStore.summarize();
+    if ((!summary.hasPsid && !summary.hasSid) || !summary.hasSapisid) {
+      throw new AuthRequiredError(
+        `Missing Google session cookies (${summary.missingRecommended.join(", ")}). Run \`notebook-assistant auth login\` or \`auth import\`.`,
+      );
+    }
+    const wiz = await fetchWizBootstrap(this.http, this.accountIndex, {
+      wizKeys: this.schemaRegistry.getWizKeys(),
+      syncedBuildLabel: this.schemaRegistry.getSchema().buildLabel,
+    });
+    this.wizCache = wiz;
+    this.wizCachedAt = Date.now();
+    await this.schemaRegistry.syncForBootstrap(this.http, wiz);
+    return wiz;
+  }
+
+  private async withAutoRecovery<T>(
+    fn: (wiz: WizBootstrapData) => Promise<T>,
+    options: { idempotent?: boolean } = {},
+  ): Promise<T> {
+    const idempotent = options.idempotent ?? true;
+    try {
+      const wiz = await this.ensureBootstrap();
+      return await fn(wiz);
+    } catch (err) {
+      if (err instanceof AuthRequiredError) {
+        const summary = this.cookieStore.summarize();
+        if ((!summary.hasPsid && !summary.hasSid) || !summary.hasSapisid) {
+          throw err;
+        }
+
+        // Tier 1: pure-HTTP RotateCookies
+        let wizAfterRotate: WizBootstrapData | null = null;
+        try {
+          await rotateGoogleCookies(this.cookieStore, this.http);
+          wizAfterRotate = await this.ensureBootstrap(true);
+        } catch (rotateErr) {
+          if (!(rotateErr instanceof AuthRequiredError)) {
+            const retryMsg =
+              rotateErr instanceof Error ? rotateErr.message : String(rotateErr);
+            throw new AuthRequiredError(
+              `${err.message} (auto-recovery failed: ${retryMsg})`,
+            );
+          }
+        }
+
+        if (wizAfterRotate) {
+          try {
+            return await fn(wizAfterRotate);
+          } catch (fnErr) {
+            if (!(fnErr instanceof AuthRequiredError)) throw fnErr;
+          }
+        }
+
+        // Tier 2: silent headless browser-profile refresh
+        const mtimeAfterRotate = this.cookieStore.getFileMtimeMs();
+        try {
+          const refreshed =
+            await this.tryBrowserProfileRefresh(mtimeAfterRotate);
+          if (refreshed) {
+            const wiz = await this.ensureBootstrap(true);
+            return await fn(wiz);
+          }
+        } catch (browserErr) {
+          if (browserErr instanceof AuthRequiredError) throw browserErr;
+          const retryMsg =
+            browserErr instanceof Error
+              ? browserErr.message
+              : String(browserErr);
+          throw new AuthRequiredError(
+            `${err.message} (browser-profile refresh failed: ${retryMsg})`,
+          );
+        }
+
+        throw err;
+      }
+
+      if (err instanceof ProtocolDriftError) {
+        this.invalidateCaches();
+        const wiz = await this.ensureBootstrap(true);
+        await this.schemaRegistry.syncForBootstrap(this.http, wiz, {
+          force: true,
+        });
+        if (idempotent) {
+          return await fn(wiz);
+        }
+      }
+
+      throw err;
+    }
+  }
+
+  async login(
+    options: BrowserLoginOptions = {},
+  ): Promise<ReturnType<CookieStore["summarize"]>> {
+    const cookies = await loginWithBrowser({
+      accountIndex: options.accountIndex ?? this.accountIndex,
+      browser: options.browser,
+      timeoutMs: options.timeoutMs,
+      onStatus: options.onStatus,
+    });
+    this.cookieStore.replaceAll(cookies);
+    this.invalidateCaches();
+    return this.cookieStore.summarize();
+  }
+
+  importCookies(rawInput: string): ReturnType<CookieStore["summarize"]> {
+    const parsed: StoredCookie[] = parseCookieImport(rawInput);
+    if (parsed.length === 0) {
+      throw new Error("No valid cookies found in input.");
+    }
+    this.cookieStore.upsertMany(parsed);
+    this.cookieStore.save();
+    this.invalidateCaches();
+    return this.cookieStore.summarize();
+  }
+
+  logout(
+    options: {
+      keepProfile?: boolean;
+      notebooks?: boolean;
+      all?: boolean;
+    } = {},
+  ): {
+    clearedCookies: boolean;
+    clearedBrowserProfile: boolean;
+    clearedNotebooksStore: boolean;
+  } {
+    const clearedCookies = fs.existsSync(getCookiesPath());
+    this.cookieStore.clear();
+    this.invalidateCaches();
+
+    let clearedBrowserProfile = false;
+    if (options.all || !options.keepProfile) {
+      const profileDir = getBrowserProfileDir();
+      if (fs.existsSync(profileDir)) {
+        fs.rmSync(profileDir, { recursive: true, force: true });
+        clearedBrowserProfile = true;
+      }
+    }
+
+    let clearedNotebooksStore = false;
+    if (options.all || options.notebooks) {
+      const storePath = getNotebooksStorePath(this.accountIndex);
+      if (fs.existsSync(storePath)) {
+        fs.unlinkSync(storePath);
+        clearedNotebooksStore = true;
+      }
+    }
+
+    return {
+      clearedCookies,
+      clearedBrowserProfile,
+      clearedNotebooksStore,
+    };
+  }
+
+  async rotateCookies(): Promise<RotateResult> {
+    const res = await rotateGoogleCookies(this.cookieStore, this.http);
+    this.invalidateCaches();
+    return res;
+  }
+
+  async syncSchema(force = true): Promise<NotebookSchema> {
+    const wiz = await this.ensureBootstrap(true);
+    return this.schemaRegistry.syncForBootstrap(this.http, wiz, { force });
+  }
+
+  async status(
+    options: { testRotate?: boolean } = {},
+  ): Promise<NotebookAssistantStatus> {
+    const browserProfile = getDefaultBrowserProfile();
+    const cookies = this.cookieStore.summarize();
+    const base: NotebookAssistantStatus = {
+      dataDir: getDataDir(),
+      browserProfile,
+      cookies,
+      authenticated: false,
+      accountIndex: this.accountIndex,
+    };
+
+    if ((!cookies.hasPsid && !cookies.hasSid) || !cookies.hasSapisid) {
+      base.error = `Missing required cookies: ${cookies.missingRecommended.join(", ")}`;
+      return base;
+    }
+
+    try {
+      const rotation = options.testRotate
+        ? await this.rotateCookies()
+        : undefined;
+      const wiz = await this.ensureBootstrap(true);
+      return {
+        ...base,
+        authenticated: true,
+        buildLabel: wiz.buildLabel,
+        locale: wiz.locale,
+        schema: this.schemaRegistry.getSchema(),
+        rotation,
+      };
+    } catch (err) {
+      base.error = err instanceof Error ? err.message : String(err);
+      return base;
+    }
+  }
+
+  // --- Notebooks ---
+
+  async listNotebooks(): Promise<
+    Array<NotebookSummary & { alias?: string }>
+  > {
+    const remote = await this.withAutoRecovery((w) =>
+      listNotebooksRpc(this.http, w, this.schemaRegistry),
+    );
+    const locals = this.localNotebooks.list();
+    const aliasMap = new Map(
+      locals
+        .filter((l) => l.alias)
+        .map((l) => [l.notebookId, l.alias as string]),
+    );
+    return remote.map((nb) => ({
+      ...nb,
+      ...(aliasMap.has(nb.id) ? { alias: aliasMap.get(nb.id) } : {}),
+    }));
+  }
+
+  async getNotebook(notebookOrAlias: string): Promise<NotebookDetail & { alias?: string }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const detail = await this.withAutoRecovery((w) =>
+      getNotebookRpc(this.http, w, this.schemaRegistry, id),
+    );
+    const local = this.localNotebooks.get(id);
+    return {
+      ...detail,
+      ...(local?.alias ? { alias: local.alias } : {}),
+    };
+  }
+
+  async createNotebook(
+    title: string,
+    alias?: string,
+  ): Promise<{ notebookId: string; title: string; alias?: string }> {
+    const notebookId = await this.withAutoRecovery(
+      (w) => createNotebookRpc(this.http, w, this.schemaRegistry, title),
+      { idempotent: false },
+    );
+    const rec = await this.localNotebooks.upsert({
+      notebookId,
+      title,
+      alias,
+    });
+    return {
+      notebookId,
+      title,
+      ...(rec.alias ? { alias: rec.alias } : {}),
+    };
+  }
+
+  async renameNotebook(notebookOrAlias: string, newTitle: string): Promise<void> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    await this.withAutoRecovery((w) =>
+      renameNotebookRpc(this.http, w, this.schemaRegistry, id, newTitle),
+    );
+    await this.localNotebooks.upsert({ notebookId: id, title: newTitle });
+  }
+
+  async setNotebookAlias(
+    notebookOrAlias: string,
+    alias: string,
+  ): Promise<{ notebookId: string; alias: string }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const rec = await this.localNotebooks.upsert({ notebookId: id, alias });
+    return { notebookId: rec.notebookId, alias: rec.alias ?? alias };
+  }
+
+  async deleteNotebook(notebookOrAlias: string): Promise<void> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    await this.withAutoRecovery((w) =>
+      deleteNotebookRpc(this.http, w, this.schemaRegistry, id),
+    );
+    await this.localNotebooks.remove(id);
+  }
+
+  async summarizeNotebook(notebookOrAlias: string) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      summarizeNotebookRpc(this.http, w, this.schemaRegistry, id),
+    );
+  }
+
+  async suggestPrompts(
+    notebookOrAlias: string,
+    options: {
+      sourceIds?: string[];
+      surface?: "chat" | "quiz" | "flashcards";
+      query?: string;
+    } = {},
+  ) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      suggestPromptsRpc(
+        this.http,
+        w,
+        this.schemaRegistry,
+        id,
+        options.sourceIds,
+        options.surface,
+        options.query,
+      ),
+    );
+  }
+
+  // --- Sources ---
+
+  async addUrlSource(
+    notebookOrAlias: string,
+    url: string,
+  ): Promise<{ notebookId: string; sourceId: string }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const sourceId = await this.withAutoRecovery(
+      (w) => addUrlSourceRpc(this.http, w, this.schemaRegistry, id, url),
+      { idempotent: false },
+    );
+    return { notebookId: id, sourceId };
+  }
+
+  async addTextSource(
+    notebookOrAlias: string,
+    title: string,
+    content: string,
+  ): Promise<{ notebookId: string; sourceId: string }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const sourceId = await this.withAutoRecovery(
+      (w) =>
+        addTextSourceRpc(this.http, w, this.schemaRegistry, id, title, content),
+      { idempotent: false },
+    );
+    return { notebookId: id, sourceId };
+  }
+
+  async addLocalFileSource(
+    notebookOrAlias: string,
+    filePath: string,
+  ): Promise<{ notebookId: string; sourceId: string }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const sourceId = await this.withAutoRecovery(
+      (w) =>
+        addLocalFileSourceRpc(this.http, w, this.schemaRegistry, id, filePath),
+      { idempotent: false },
+    );
+    return { notebookId: id, sourceId };
+  }
+
+  async addDriveSource(
+    notebookOrAlias: string,
+    documentId: string,
+    title?: string,
+    docType?: "doc" | "slides" | "sheets" | "pdf",
+  ): Promise<{ notebookId: string; sourceId: string }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const sourceId = await this.withAutoRecovery(
+      (w) =>
+        addDriveSourceRpc(
+          this.http,
+          w,
+          this.schemaRegistry,
+          id,
+          documentId,
+          title,
+          docType,
+        ),
+      { idempotent: false },
+    );
+    return { notebookId: id, sourceId };
+  }
+
+  async renameSource(sourceId: string, newTitle: string): Promise<void> {
+    await this.withAutoRecovery((w) =>
+      renameSourceRpc(this.http, w, this.schemaRegistry, sourceId, newTitle),
+    );
+  }
+
+  async deleteSource(sourceId: string): Promise<void> {
+    await this.withAutoRecovery((w) =>
+      deleteSourceRpc(this.http, w, this.schemaRegistry, sourceId),
+    );
+  }
+
+  async getSourceGuide(sourceId: string) {
+    return this.withAutoRecovery((w) =>
+      getSourceGuideRpc(this.http, w, this.schemaRegistry, sourceId),
+    );
+  }
+
+  async checkSourceFreshness(sourceId: string) {
+    return this.withAutoRecovery((w) =>
+      checkSourceFreshnessRpc(this.http, w, this.schemaRegistry, sourceId),
+    );
+  }
+
+  async syncDriveSource(sourceId: string) {
+    return this.withAutoRecovery((w) =>
+      syncDriveSourceRpc(this.http, w, this.schemaRegistry, sourceId),
+    );
+  }
+
+  // --- Query & Chat ---
+
+  async query(
+    notebookOrAlias: string,
+    queryText: string,
+    options: {
+      sourceIds?: string[];
+      conversationId?: string;
+      continueLast?: boolean;
+      includeThinking?: boolean;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<QueryResult> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    let cid = options.conversationId;
+    if (!cid && options.continueLast) {
+      const local = this.localNotebooks.get(id);
+      cid =
+        local?.lastConversationId ??
+        (await this.withAutoRecovery((w) =>
+          getLastConversationIdRpc(this.http, w, this.schemaRegistry, id),
+        )) ??
+        undefined;
+    }
+
+    const res = await this.withAutoRecovery(
+      (w) =>
+        queryNotebookRpc(this.http, w, this.schemaRegistry, id, queryText, {
+          sourceIds: options.sourceIds,
+          conversationId: cid,
+          includeThinking: options.includeThinking,
+          timeoutMs: options.timeoutMs,
+          signal: options.signal,
+        }),
+      { idempotent: false },
+    );
+
+    await this.localNotebooks.upsert({
+      notebookId: id,
+      lastConversationId: res.conversationId,
+      incrementQuery: true,
+    });
+    return res;
+  }
+
+  async configureChat(
+    notebookOrAlias: string,
+    options: {
+      goal?: "default" | "learning_guide" | "custom";
+      customPrompt?: string;
+      responseLength?: "default" | "longer" | "shorter";
+    },
+  ): Promise<void> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    await this.withAutoRecovery((w) =>
+      configureChatRpc(this.http, w, this.schemaRegistry, id, options),
+    );
+  }
+
+  async getChatHistory(notebookOrAlias: string, limit = 50) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      getChatHistoryRpc(this.http, w, this.schemaRegistry, id, limit),
+    );
+  }
+
+  async deleteChatHistory(notebookOrAlias: string) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      deleteChatHistoryRpc(this.http, w, this.schemaRegistry, id),
+    );
+  }
+
+  // --- Research ---
+
+  async startResearch(
+    notebookOrAlias: string,
+    query: string,
+    options: {
+      source?: "web" | "drive";
+      mode?: "fast" | "deep";
+      wait?: boolean;
+      autoImport?: boolean;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      onProgress?: (ev: ProgressEvent) => void;
+    } = {},
+  ) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const startedAt = Date.now();
+    const mode = options.mode ?? "fast";
+    const source = options.source ?? "web";
+
+    const started = await this.withAutoRecovery(
+      (w) =>
+        startResearchRpc(this.http, w, this.schemaRegistry, id, query, source, mode),
+      { idempotent: false },
+    );
+
+    if (!options.wait) {
+      return started;
+    }
+
+    const timeoutMs =
+      options.timeoutMs ?? (mode === "deep" ? 420_000 : 120_000);
+    const deadline = startedAt + timeoutMs;
+
+    while (Date.now() < deadline) {
+      options.onProgress?.({
+        stage: "polling",
+        message: `Polling ${mode} research for notebook ${id}...`,
+        elapsedMs: Date.now() - startedAt,
+      });
+      await sleepWithAbort(3_000, options.signal);
+
+      const polled = await this.pollResearch(id);
+      if (polled.status === "completed") {
+        if (options.autoImport && polled.taskId && polled.sources.length > 0) {
+          const imported = await this.importResearchSources(
+            id,
+            polled.taskId,
+            polled.sources,
+          );
+          return { ...polled, imported };
+        }
+        return polled;
+      }
+    }
+
+    return {
+      ...started,
+      status: "in_progress",
+      message: "Research is still running; call poll later.",
+    };
+  }
+
+  async pollResearch(notebookOrAlias: string): Promise<ResearchPollResult> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      pollResearchRpc(this.http, w, this.schemaRegistry, id),
+    );
+  }
+
+  async importResearchSources(
+    notebookOrAlias: string,
+    taskId: string,
+    sources: ResearchDiscoveredSource[],
+  ): Promise<NotebookSourceSummary[]> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery(
+      (w) =>
+        importResearchSourcesRpc(
+          this.http,
+          w,
+          this.schemaRegistry,
+          id,
+          taskId,
+          sources,
+        ),
+      { idempotent: false },
+    );
+  }
+
+  // --- Studio & Mind Maps ---
+
+  async createStudioArtifact(input: {
+    notebook: string;
+    type:
+      | "audio"
+      | "video"
+      | "report"
+      | "flashcards"
+      | "quiz"
+      | "infographic"
+      | "slide_deck"
+      | "data_table"
+      | "mind_map";
+    sourceIds?: string[];
+    language?: string;
+    focusPrompt?: string;
+    audioFormat?: "deep_dive" | "brief" | "critique" | "debate";
+    audioLength?: "short" | "default" | "long";
+    videoStyle?: string;
+    orientation?: "landscape" | "portrait" | "square";
+    quantity?: "fewer" | "standard" | "more";
+    difficulty?: "easy" | "medium" | "hard";
+    title?: string;
+    saveMindMap?: boolean;
+    wait?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onProgress?: (ev: ProgressEvent) => void;
+  }) {
+    const id = this.resolveNotebookId(input.notebook);
+    let sourceIds = input.sourceIds;
+    if (!sourceIds || sourceIds.length === 0) {
+      const detail = await this.getNotebook(id);
+      sourceIds = detail.sources.map((s) => s.id);
+    }
+
+    if (input.type === "mind_map") {
+      const gen = await this.withAutoRecovery(
+        (w) => generateMindMapRpc(this.http, w, this.schemaRegistry, sourceIds!),
+        { idempotent: false },
+      );
+      if (input.saveMindMap !== false && gen.mindMapJson) {
+        const saved = await this.withAutoRecovery(
+          (w) =>
+            saveMindMapRpc(
+              this.http,
+              w,
+              this.schemaRegistry,
+              id,
+              gen.mindMapJson!,
+              sourceIds!,
+              input.title ?? "Mind Map",
+            ),
+          { idempotent: false },
+        );
+        return {
+          type: "mind_map",
+          status: "completed",
+          ...gen,
+          ...saved,
+        };
+      }
+      return { type: "mind_map", status: "completed", ...gen };
+    }
+
+    const startedAt = Date.now();
+    const created = await this.withAutoRecovery(
+      (w) =>
+        createStudioArtifactRpc(this.http, w, this.schemaRegistry, {
+          ...input,
+          notebookId: id,
+          type: input.type as Exclude<typeof input.type, "mind_map">,
+          sourceIds: sourceIds!,
+        }),
+      { idempotent: false },
+    );
+
+    if (!input.wait || !created.artifactId) {
+      return created;
+    }
+
+    const timeoutMs = input.timeoutMs ?? 420_000;
+    const deadline = startedAt + timeoutMs;
+
+    while (Date.now() < deadline) {
+      input.onProgress?.({
+        stage: "polling",
+        message: `Waiting for ${input.type} artifact ${created.artifactId}...`,
+        elapsedMs: Date.now() - startedAt,
+      });
+      await sleepWithAbort(4_000, input.signal);
+
+      const list = await this.pollStudioStatus(id);
+      const found = list.find((a) => a.artifactId === created.artifactId);
+      if (found && (found.status === "completed" || found.status === "failed")) {
+        return found;
+      }
+    }
+
+    return created;
+  }
+
+  async pollStudioStatus(notebookOrAlias: string): Promise<StudioArtifactInfo[]> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      pollStudioStatusRpc(this.http, w, this.schemaRegistry, id),
+    );
+  }
+
+  async getArtifactContent(notebookOrAlias: string, artifactId: string) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      getArtifactContentRpc(this.http, w, this.schemaRegistry, id, artifactId),
+    );
+  }
+
+  async renameArtifact(
+    notebookOrAlias: string,
+    artifactId: string,
+    newTitle: string,
+  ): Promise<void> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    await this.withAutoRecovery((w) =>
+      renameArtifactRpc(
+        this.http,
+        w,
+        this.schemaRegistry,
+        id,
+        artifactId,
+        newTitle,
+      ),
+    );
+  }
+
+  async exportArtifact(
+    notebookOrAlias: string,
+    artifactId: string,
+    format: "docs" | "sheets" = "docs",
+    title = "Export",
+  ) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      exportArtifactRpc(
+        this.http,
+        w,
+        this.schemaRegistry,
+        id,
+        artifactId,
+        format,
+        title,
+      ),
+    );
+  }
+
+  async deleteStudioArtifact(
+    notebookOrAlias: string,
+    artifactId: string,
+  ): Promise<void> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    await this.withAutoRecovery((w) =>
+      deleteStudioArtifactRpc(this.http, w, this.schemaRegistry, id, artifactId),
+    );
+  }
+
+  // --- Notes & Mind Maps ---
+
+  async listNotes(notebookOrAlias: string): Promise<NoteRecord[]> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      listNotesRpc(this.http, w, this.schemaRegistry, id, false),
+    );
+  }
+
+  async listMindMaps(notebookOrAlias: string): Promise<NoteRecord[]> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      listNotesRpc(this.http, w, this.schemaRegistry, id, true),
+    );
+  }
+
+  async createNote(notebookOrAlias: string, title: string, content = "") {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery(
+      (w) => createNoteRpc(this.http, w, this.schemaRegistry, id, title, content),
+      { idempotent: false },
+    );
+  }
+
+  async updateNote(
+    notebookOrAlias: string,
+    noteId: string,
+    content: string,
+    title: string,
+  ): Promise<void> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    await this.withAutoRecovery((w) =>
+      updateNoteRpc(
+        this.http,
+        w,
+        this.schemaRegistry,
+        id,
+        noteId,
+        content,
+        title,
+      ),
+    );
+  }
+
+  async deleteNoteOrMindMap(
+    notebookOrAlias: string,
+    noteId: string,
+  ): Promise<void> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    await this.withAutoRecovery((w) =>
+      deleteNoteOrMindMapRpc(this.http, w, this.schemaRegistry, id, noteId),
+    );
+  }
+
+  // --- Sharing ---
+
+  async getShareStatus(notebookOrAlias: string) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      getShareStatusRpc(this.http, w, this.schemaRegistry, id),
+    );
+  }
+
+  async setNotebookPublic(notebookOrAlias: string, isPublic: boolean) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      setNotebookPublicRpc(this.http, w, this.schemaRegistry, id, isPublic),
+    );
+  }
+
+  async setNotebookUserPermission(
+    notebookOrAlias: string,
+    email: string,
+    role: "editor" | "viewer" | "remove",
+    notify = true,
+    message = "",
+  ) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      setNotebookUserPermissionRpc(
+        this.http,
+        w,
+        this.schemaRegistry,
+        id,
+        email,
+        role,
+        notify,
+        message,
+      ),
+    );
+  }
+}
