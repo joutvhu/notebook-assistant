@@ -92,6 +92,14 @@ export function getLockDir(): string {
   return path.join(getDataDir(), "locks");
 }
 
+export function getDownloadsDir(): string {
+  const override = process.env.NOTEBOOK_DOWNLOADS_DIR?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  return path.join(os.homedir(), "Downloads", "notebook-assistant");
+}
+
 export function getDefaultBrowserProfile(): BrowserProfileMeta {
   const platformToken =
     process.platform === "darwin"

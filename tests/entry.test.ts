@@ -22,8 +22,11 @@ test("src/index.ts exports library, CLI, and MCP entrypoints without side effect
   assert.ok(commandNames.includes("notebooks"));
   assert.ok(commandNames.includes("sources"));
   assert.ok(commandNames.includes("ask"));
+  assert.ok(commandNames.includes("chat"));
   assert.ok(commandNames.includes("research"));
   assert.ok(commandNames.includes("studio"));
+  assert.ok(commandNames.includes("notes"));
+  assert.ok(commandNames.includes("share"));
   assert.ok(commandNames.includes("mcp"));
 });
 

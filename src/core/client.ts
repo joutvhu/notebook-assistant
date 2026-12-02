@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import {
   BrowserLoginOptions,
   loginWithBrowser,
@@ -20,8 +21,15 @@ import {
   getCookiesPath,
   getDataDir,
   getDefaultBrowserProfile,
+  getDownloadsDir,
   getNotebooksStorePath,
 } from "./config/paths.js";
+import {
+  ArtifactDownloadResult,
+  downloadNotebookMediaUrl,
+  inferExtensionFromMime,
+  writeTextArtifactFile,
+} from "./media/media-download.js";
 import { ProtocolDriftError } from "./protocol/batchexecute.js";
 import {
   addDriveSourceRpc,
@@ -792,6 +800,9 @@ export class NotebookAssistantClient {
     difficulty?: "easy" | "medium" | "hard";
     title?: string;
     saveMindMap?: boolean;
+    saveMedia?: boolean;
+    outputDir?: string;
+    outputPath?: string;
     wait?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -809,8 +820,11 @@ export class NotebookAssistantClient {
         (w) => generateMindMapRpc(this.http, w, this.schemaRegistry, sourceIds!),
         { idempotent: false },
       );
+      let saved:
+        | { mindMapId: string | null; title: string; mindMapJson: string | null }
+        | undefined;
       if (input.saveMindMap !== false && gen.mindMapJson) {
-        const saved = await this.withAutoRecovery(
+        saved = await this.withAutoRecovery(
           (w) =>
             saveMindMapRpc(
               this.http,
@@ -823,14 +837,31 @@ export class NotebookAssistantClient {
             ),
           { idempotent: false },
         );
-        return {
-          type: "mind_map",
-          status: "completed",
-          ...gen,
-          ...saved,
-        };
       }
-      return { type: "mind_map", status: "completed", ...gen };
+      let download: ArtifactDownloadResult | undefined;
+      if (
+        (input.saveMedia || input.outputPath || input.outputDir) &&
+        gen.mindMapJson
+      ) {
+        const destPath =
+          input.outputPath ??
+          path.join(
+            input.outputDir ?? getDownloadsDir(),
+            `${id}-mind-map-${Date.now()}.json`,
+          );
+        download = await writeTextArtifactFile(
+          destPath,
+          gen.mindMapJson,
+          "application/json",
+        );
+      }
+      return {
+        type: "mind_map",
+        status: "completed",
+        ...gen,
+        ...(saved ?? {}),
+        ...(download ? { localPath: download.localPath, download } : {}),
+      };
     }
 
     const startedAt = Date.now();
@@ -863,11 +894,113 @@ export class NotebookAssistantClient {
       const list = await this.pollStudioStatus(id);
       const found = list.find((a) => a.artifactId === created.artifactId);
       if (found && (found.status === "completed" || found.status === "failed")) {
+        if (
+          found.status === "completed" &&
+          (input.saveMedia || input.outputPath || input.outputDir)
+        ) {
+          const download = await this.downloadStudioArtifact(
+            id,
+            found.artifactId,
+            {
+              outputDir: input.outputDir,
+              outputPath: input.outputPath,
+              artifact: found,
+            },
+          ).catch(() => null);
+          if (download) {
+            return { ...found, localPath: download.localPath, download };
+          }
+        }
         return found;
       }
     }
 
     return created;
+  }
+
+  async downloadStudioArtifact(
+    notebookOrAlias: string,
+    artifactId: string,
+    options: {
+      outputDir?: string;
+      outputPath?: string;
+      artifact?: StudioArtifactInfo;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<ArtifactDownloadResult> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const artifact =
+      options.artifact ??
+      (await this.pollStudioStatus(id)).find((a) => a.artifactId === artifactId);
+
+    if (!artifact) {
+      throw new Error(
+        `Artifact "${artifactId}" not found in notebook "${id}".`,
+      );
+    }
+
+    const safeName = (artifact.title || artifact.type || artifactId)
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, "-")
+      .replace(/\s+/g, "-")
+      .slice(0, 64);
+
+    if (artifact.mediaUrl) {
+      const dest =
+        options.outputPath ??
+        path.join(
+          options.outputDir ?? getDownloadsDir(),
+          `${safeName}-${artifactId.slice(0, 8)}`,
+        );
+      return this.withAutoRecovery(
+        () =>
+          downloadNotebookMediaUrl(this.http, artifact.mediaUrl!, dest, {
+            artifactType: artifact.type,
+            timeoutMs: options.timeoutMs,
+            signal: options.signal,
+          }),
+        { idempotent: true },
+      );
+    }
+
+    if (artifact.content) {
+      const ext = inferExtensionFromMime("text/markdown", artifact.type);
+      const dest =
+        options.outputPath ??
+        path.join(
+          options.outputDir ?? getDownloadsDir(),
+          `${safeName}-${artifactId.slice(0, 8)}${ext}`,
+        );
+      return writeTextArtifactFile(dest, artifact.content, "text/markdown");
+    }
+
+    const interactive = await this.getArtifactContent(id, artifactId);
+    if (interactive.html) {
+      const dest =
+        options.outputPath ??
+        path.join(
+          options.outputDir ?? getDownloadsDir(),
+          `${safeName}-${artifactId.slice(0, 8)}.html`,
+        );
+      return writeTextArtifactFile(dest, interactive.html, "text/html");
+    }
+    if (interactive.mindMapTree) {
+      const dest =
+        options.outputPath ??
+        path.join(
+          options.outputDir ?? getDownloadsDir(),
+          `${safeName}-${artifactId.slice(0, 8)}.json`,
+        );
+      return writeTextArtifactFile(
+        dest,
+        interactive.mindMapTree,
+        "application/json",
+      );
+    }
+
+    throw new Error(
+      `Artifact "${artifactId}" (${artifact.type}, status=${artifact.status}) has no downloadable mediaUrl or content yet.`,
+    );
   }
 
   async pollStudioStatus(notebookOrAlias: string): Promise<StudioArtifactInfo[]> {
@@ -960,9 +1093,14 @@ export class NotebookAssistantClient {
     notebookOrAlias: string,
     noteId: string,
     content: string,
-    title: string,
+    title?: string,
   ): Promise<void> {
     const id = this.resolveNotebookId(notebookOrAlias);
+    let resolvedTitle = title;
+    if (!resolvedTitle) {
+      const notes = await this.listNotes(id);
+      resolvedTitle = notes.find((n) => n.id === noteId)?.title ?? "Untitled";
+    }
     await this.withAutoRecovery((w) =>
       updateNoteRpc(
         this.http,
@@ -971,7 +1109,7 @@ export class NotebookAssistantClient {
         id,
         noteId,
         content,
-        title,
+        resolvedTitle!,
       ),
     );
   }

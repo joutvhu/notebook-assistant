@@ -249,6 +249,23 @@ export function createCliProgram(): Command {
       printOutput(res, opts.json);
     });
 
+  nbCmd
+    .command("prompts <notebook>")
+    .description("Get AI-suggested prompts/questions for a notebook")
+    .option("--surface <type>", "chat | quiz | flashcards", "chat")
+    .option("--query <text>", "Optional topic filter")
+    .option("-s, --source <ids...>", "Optional source IDs subset")
+    .option("--json", "Output JSON")
+    .action(async (notebook, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.suggestPrompts(notebook, {
+        sourceIds: opts.source,
+        surface: opts.surface,
+        query: opts.query,
+      });
+      printOutput({ prompts: res }, opts.json);
+    });
+
   // --- sources ---
   const srcCmd = program
     .command("sources")
@@ -285,6 +302,63 @@ export function createCliProgram(): Command {
     });
 
   srcCmd
+    .command("add-drive <notebook> <documentId>")
+    .description("Add a Google Drive document as a source")
+    .option("--title <title>", "Display title", "Drive Document")
+    .option("--type <docType>", "doc | slides | sheets | pdf", "doc")
+    .option("--json", "Output JSON")
+    .action(async (notebook, documentId, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.addDriveSource(
+        notebook,
+        documentId,
+        opts.title,
+        opts.type,
+      );
+      printOutput(res, opts.json);
+    });
+
+  srcCmd
+    .command("guide <sourceId>")
+    .description("Get AI-generated summary and key topics for a source")
+    .option("--json", "Output JSON")
+    .action(async (sourceId, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const guide = await client.getSourceGuide(sourceId);
+      printOutput({ sourceId, guide }, opts.json);
+    });
+
+  srcCmd
+    .command("rename <sourceId> <title>")
+    .description("Rename a source")
+    .option("--json", "Output JSON")
+    .action(async (sourceId, title, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      await client.renameSource(sourceId, title);
+      printOutput({ sourceId, title, renamed: true }, opts.json);
+    });
+
+  srcCmd
+    .command("freshness <sourceId>")
+    .description("Check if a URL/Drive source has newer content")
+    .option("--json", "Output JSON")
+    .action(async (sourceId, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const freshness = await client.checkSourceFreshness(sourceId);
+      printOutput({ sourceId, freshness }, opts.json);
+    });
+
+  srcCmd
+    .command("sync <sourceId>")
+    .description("Sync a Google Drive source to its latest content")
+    .option("--json", "Output JSON")
+    .action(async (sourceId, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const synced = await client.syncDriveSource(sourceId);
+      printOutput({ sourceId, synced }, opts.json);
+    });
+
+  srcCmd
     .command("delete <sourceId>")
     .description("Permanently delete a source")
     .option("--confirm", "Confirm permanent deletion", false)
@@ -298,7 +372,7 @@ export function createCliProgram(): Command {
       printOutput({ sourceId, deleted: true }, opts.json);
     });
 
-  // --- ask / query ---
+  // --- ask / query & chat ---
   program
     .command("ask <notebook> <query>")
     .alias("query")
@@ -319,6 +393,53 @@ export function createCliProgram(): Command {
       printOutput(res, opts.json, () => {
         console.log(res.answer);
       });
+    });
+
+  const chatCmd = program
+    .command("chat")
+    .description("Manage notebook chat history and persona settings");
+
+  chatCmd
+    .command("history <notebook>")
+    .option("--limit <n>", "Max turns to return", "50")
+    .option("--json", "Output JSON")
+    .action(async (notebook, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.getChatHistory(
+        notebook,
+        Number.parseInt(opts.limit, 10) || 50,
+      );
+      printOutput(res, opts.json);
+    });
+
+  chatCmd
+    .command("configure <notebook>")
+    .option("--goal <goal>", "default | learning_guide | custom", "default")
+    .option("--prompt <text>", "Custom prompt when --goal custom")
+    .option("--length <len>", "default | longer | shorter", "default")
+    .option("--json", "Output JSON")
+    .action(async (notebook, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      await client.configureChat(notebook, {
+        goal: opts.goal,
+        customPrompt: opts.prompt,
+        responseLength: opts.length,
+      });
+      printOutput({ notebook, configured: true }, opts.json);
+    });
+
+  chatCmd
+    .command("clear <notebook>")
+    .description("Delete chat history for a notebook")
+    .option("--confirm", "Confirm permanent deletion", false)
+    .option("--json", "Output JSON")
+    .action(async (notebook, opts, cmd) => {
+      if (!opts.confirm) {
+        throw new Error("Pass --confirm to delete chat history.");
+      }
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.deleteChatHistory(notebook);
+      printOutput(res, opts.json);
     });
 
   // --- research ---
@@ -353,6 +474,34 @@ export function createCliProgram(): Command {
       printOutput(res, opts.json);
     });
 
+  resCmd
+    .command("import <notebook> <taskId>")
+    .description("Import polled research sources JSON from file or stdin")
+    .option("-f, --file <path>", "JSON file containing sources array from poll")
+    .option("--json", "Output JSON")
+    .action(async (notebook, taskId, opts, cmd) => {
+      const raw = opts.file
+        ? fs.readFileSync(opts.file, "utf8")
+        : await (async () => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of process.stdin) {
+              chunks.push(Buffer.from(chunk));
+            }
+            return Buffer.concat(chunks).toString("utf8");
+          })();
+      const parsed = JSON.parse(raw) as unknown;
+      const sources = Array.isArray(parsed)
+        ? parsed
+        : ((parsed as { sources?: unknown[] }).sources ?? []);
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const imported = await client.importResearchSources(
+        notebook,
+        taskId,
+        sources as Parameters<typeof client.importResearchSources>[2],
+      );
+      printOutput({ importedCount: imported.length, imported }, opts.json);
+    });
+
   // --- studio ---
   const studioCmd = program
     .command("studio")
@@ -374,6 +523,8 @@ export function createCliProgram(): Command {
     )
     .option("--lang <code>", "Language code", "en")
     .option("--focus <prompt>", "Focus prompt")
+    .option("--save", "Download completed artifact locally when --wait is set", false)
+    .option("-o, --output <path>", "Explicit output file path")
     .option("--wait", "Wait until completion", false)
     .option("--json", "Output JSON")
     .action(async (notebook, type, opts, cmd) => {
@@ -383,8 +534,165 @@ export function createCliProgram(): Command {
         type,
         language: opts.lang,
         focusPrompt: opts.focus,
+        saveMedia: Boolean(opts.save || opts.output),
+        outputPath: opts.output,
         wait: Boolean(opts.wait),
       });
+      printOutput(res, opts.json);
+    });
+
+  studioCmd
+    .command("get <notebook> <artifactId>")
+    .description("Get interactive HTML or mind map tree for a completed artifact")
+    .option("--json", "Output JSON")
+    .action(async (notebook, artifactId, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.getArtifactContent(notebook, artifactId);
+      printOutput(res, opts.json);
+    });
+
+  studioCmd
+    .command("download <notebook> <artifactId>")
+    .description("Download completed studio artifact media or text locally")
+    .option("-o, --output <path>", "Explicit output file path")
+    .option("--dir <dir>", "Output directory")
+    .option("--json", "Output JSON")
+    .action(async (notebook, artifactId, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.downloadStudioArtifact(notebook, artifactId, {
+        outputPath: opts.output,
+        outputDir: opts.dir,
+      });
+      printOutput(res, opts.json);
+    });
+
+  studioCmd
+    .command("rename <notebook> <artifactId> <title>")
+    .option("--json", "Output JSON")
+    .action(async (notebook, artifactId, title, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      await client.renameArtifact(notebook, artifactId, title);
+      printOutput({ notebook, artifactId, title, renamed: true }, opts.json);
+    });
+
+  studioCmd
+    .command("export <notebook> <artifactId>")
+    .option("--format <fmt>", "docs | sheets", "docs")
+    .option("--title <title>", "Export title", "Export")
+    .option("--json", "Output JSON")
+    .action(async (notebook, artifactId, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.exportArtifact(
+        notebook,
+        artifactId,
+        opts.format,
+        opts.title,
+      );
+      printOutput(res, opts.json);
+    });
+
+  studioCmd
+    .command("delete <notebook> <artifactId>")
+    .option("--confirm", "Confirm permanent deletion", false)
+    .option("--json", "Output JSON")
+    .action(async (notebook, artifactId, opts, cmd) => {
+      if (!opts.confirm) {
+        throw new Error("Pass --confirm to delete a studio artifact.");
+      }
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      await client.deleteStudioArtifact(notebook, artifactId);
+      printOutput({ notebook, artifactId, deleted: true }, opts.json);
+    });
+
+  // --- notes ---
+  const notesCmd = program
+    .command("notes")
+    .description("Manage notes and mind maps");
+
+  notesCmd
+    .command("list <notebook>")
+    .option("--mind-maps", "List mind maps instead of notes", false)
+    .option("--json", "Output JSON")
+    .action(async (notebook, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const items = opts.mindMaps
+        ? await client.listMindMaps(notebook)
+        : await client.listNotes(notebook);
+      printOutput({ items }, opts.json);
+    });
+
+  notesCmd
+    .command("create <notebook> <title> [content]")
+    .option("--json", "Output JSON")
+    .action(async (notebook, title, content, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.createNote(notebook, title, content ?? "");
+      printOutput(res, opts.json);
+    });
+
+  notesCmd
+    .command("update <notebook> <noteId> <content>")
+    .option("--title <title>", "Optional new title (preserves existing if omitted)")
+    .option("--json", "Output JSON")
+    .action(async (notebook, noteId, content, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      await client.updateNote(notebook, noteId, content, opts.title);
+      printOutput({ notebook, noteId, updated: true }, opts.json);
+    });
+
+  notesCmd
+    .command("delete <notebook> <noteId>")
+    .option("--confirm", "Confirm permanent deletion", false)
+    .option("--json", "Output JSON")
+    .action(async (notebook, noteId, opts, cmd) => {
+      if (!opts.confirm) {
+        throw new Error("Pass --confirm to permanently delete a note.");
+      }
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      await client.deleteNoteOrMindMap(notebook, noteId);
+      printOutput({ notebook, noteId, deleted: true }, opts.json);
+    });
+
+  // --- share ---
+  const shareCmd = program
+    .command("share")
+    .description("Manage notebook sharing and collaborators");
+
+  shareCmd
+    .command("status <notebook>")
+    .option("--json", "Output JSON")
+    .action(async (notebook, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const status = await client.getShareStatus(notebook);
+      printOutput({ notebook, status }, opts.json);
+    });
+
+  shareCmd
+    .command("public <notebook> <access>")
+    .description("Set public link access: public | private")
+    .option("--json", "Output JSON")
+    .action(async (notebook, access, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const isPublic = access === "public" || access === "anyone_with_link";
+      const res = await client.setNotebookPublic(notebook, isPublic);
+      printOutput(res, opts.json);
+    });
+
+  shareCmd
+    .command("user <notebook> <email> <role>")
+    .description("Manage collaborator: editor | viewer | remove")
+    .option("--no-notify", "Do not send notification email")
+    .option("--message <text>", "Optional welcome message", "")
+    .option("--json", "Output JSON")
+    .action(async (notebook, email, role, opts, cmd) => {
+      const client = new NotebookAssistantClient(getAccountIndex(cmd));
+      const res = await client.setNotebookUserPermission(
+        notebook,
+        email,
+        role,
+        Boolean(opts.notify),
+        opts.message ?? "",
+      );
       printOutput(res, opts.json);
     });
 

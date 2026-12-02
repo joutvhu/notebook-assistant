@@ -369,11 +369,10 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
             if (
               !args.notebook ||
               !args.noteId ||
-              args.content === undefined ||
-              !args.title
+              args.content === undefined
             ) {
               throw new Error(
-                "`notebook`, `noteId`, `title`, and `content` are required for update_note.",
+                "`notebook`, `noteId`, and `content` are required for update_note.",
               );
             }
             await client.updateNote(
@@ -704,12 +703,12 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
   server.registerTool(
     "notebook_studio",
     {
-      title: "Generate, Poll, Read, Rename, or Export Studio Artifacts",
+      title: "Generate, Poll, Read, Rename, Export, or Download Studio Artifacts",
       description:
-        "Manage NotebookLM Studio outputs (`audio`, `video`, `report`, `flashcards`, `quiz`, `infographic`, `slide_deck`, `data_table`, `mind_map`): create artifacts (with optional `wait: true`), check status, read interactive HTML/mind-map JSON, rename, or export to Google Docs/Sheets.",
+        "Manage NotebookLM Studio outputs (`audio`, `video`, `report`, `flashcards`, `quiz`, `infographic`, `slide_deck`, `data_table`, `mind_map`): create artifacts (with optional `wait: true` and `saveMedia: true`), check status, read interactive HTML/mind-map JSON, download media/content locally, rename, or export to Google Docs/Sheets.",
       inputSchema: {
         action: z
-          .enum(["create", "status", "get", "rename", "export"])
+          .enum(["create", "status", "get", "rename", "export", "download"])
           .default("create")
           .describe("Studio action (default: create)"),
         notebook: z.string().min(1).describe("Notebook ID or local alias"),
@@ -762,7 +761,7 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
         artifactId: z
           .string()
           .optional()
-          .describe("Artifact ID for `get`, `rename`, or `export`"),
+          .describe("Artifact ID for `get`, `rename`, `export`, or `download`"),
         title: z
           .string()
           .optional()
@@ -775,6 +774,18 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           .boolean()
           .optional()
           .describe("Save generated mind_map to the notebook (default: true)"),
+        saveMedia: z
+          .boolean()
+          .optional()
+          .describe("Download completed artifact media/content locally when `wait: true`"),
+        outputDir: z
+          .string()
+          .optional()
+          .describe("Directory to save downloaded artifact files (default: ~/Downloads/notebook-assistant)"),
+        outputPath: z
+          .string()
+          .optional()
+          .describe("Explicit local file path for downloaded artifact"),
         wait: z
           .boolean()
           .optional()
@@ -819,6 +830,26 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
             return toJsonResult(
               await client.getArtifactContent(args.notebook, args.artifactId),
             );
+          }
+          case "download": {
+            if (!args.artifactId) {
+              throw new Error("`artifactId` is required for action='download'.");
+            }
+            const dl = await client.downloadStudioArtifact(
+              args.notebook,
+              args.artifactId,
+              {
+                outputDir: args.outputDir,
+                outputPath: args.outputPath,
+                timeoutMs: args.timeoutMs,
+                signal: extra?.signal,
+              },
+            );
+            return toJsonResult({
+              notebook: args.notebook,
+              artifactId: args.artifactId,
+              ...dl,
+            });
           }
           case "rename": {
             if (!args.artifactId || !args.title) {
@@ -868,6 +899,9 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
               difficulty: args.difficulty,
               title: args.title,
               saveMindMap: args.saveMindMap,
+              saveMedia: args.saveMedia,
+              outputDir: args.outputDir,
+              outputPath: args.outputPath,
               wait: args.wait,
               timeoutMs: args.timeoutMs,
               signal: extra?.signal,

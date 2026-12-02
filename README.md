@@ -4,7 +4,7 @@ Browser-free CLI and MCP (Model Context Protocol) server for **Google Gemini Not
 
 ## Features
 
-- **Browser-Free HTTP + TLS Impersonation (`impit`)**: Communicates directly with `notebooklm.google.com` `batchexecute` and `GenerateFreeFormStreamed` without running a background browser.
+- **Browser-Free HTTP + TLS Impersonation (`impit`)**: Communicates directly with `notebook.google.com` `batchexecute` and `GenerateFreeFormStreamed` without running a background browser.
 - **Encrypted Cookie Store (`cookies.enc.json`)**: AES-256-GCM encryption protected by Windows DPAPI (`CurrentUser`), with cross-process advisory file locks (`locks/`), proactive `RotateCookies`, and silent headless `browser-profile/` fallback recovery.
 - **Zero-Playwright Two-Phase Browser Login (`auth login`)**: Launches local Chrome/Edge cleanly without automation flags so Google Sign-In works reliably, then extracts `HttpOnly` cookies via CDP.
 - **Auto-Syncing Protocol Schema (`SchemaRegistry`)**: Extracts `SNlM0e`, `cfb2h`, `FdrFJe`, `TuX5cc` from `WIZ_global_data` and caches bundle-synced `Query` paths and WIZ keys by build label (`boq_labs-tailwind-frontend_*`), with `schema-overrides.json` support.
