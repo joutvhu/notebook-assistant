@@ -81,10 +81,10 @@ export function extractBundleUrlsFromHtml(html: string): string[] {
       /https:\/\/[a-z0-9.-]*gstatic\.com\/[^"'<>\\\s]*\/_\/js\/[^\s"'<>\\]+/g,
     ) ?? []),
     ...(html.match(
-      /https:\/\/[^\s"'<>\\]+\bLabsTailwindUi[^\s"'<>\\]*\bm=[^\s"'<>\\]+/g,
+      /https:\/\/[^\s"'<>\\]+\bLabsTailwindUi[^\s"'<>\\]*\/_\/js\/[^\s"'<>\\]*\bm=[^\s"'<>\\]+/g,
     ) ?? []),
   ];
-  return [...new Set(matches)];
+  return [...new Set(matches)].filter((u) => !u.includes("/_/ss/"));
 }
 
 function getWizString(wiz: Record<string, unknown>, key: string): string {
