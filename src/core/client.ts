@@ -825,8 +825,10 @@ export class NotebookAssistantClient {
   ): Promise<QueryResult> {
     const id = this.resolveNotebookId(notebookOrAlias);
     let cid = options.conversationId;
-    if (!cid && options.continueLast) {
-      const local = this.localNotebooks.get(id);
+    if (!cid) {
+      const local = options.continueLast
+        ? this.localNotebooks.get(id)
+        : undefined;
       cid =
         local?.lastConversationId ??
         (await this.withAutoRecovery((w) =>

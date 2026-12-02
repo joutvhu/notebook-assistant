@@ -15,6 +15,7 @@ import {
   cancelResearchRpc,
   copyNotebookRpc,
   createStudioArtifactRpc,
+  deleteChatHistoryRpc,
   deleteNoteOrMindMapRpc,
   deleteStudioArtifactRpc,
   extractQueryPathFromBundle,
@@ -25,6 +26,8 @@ import {
   extractWrbFrResult,
   generateReportSuggestionsRpc,
   getArtifactCustomizationChoicesRpc,
+  getChatHistoryRpc,
+  getLastConversationIdRpc,
   getQuotaSummaryRpc,
   getSourceContentRpc,
   importResearchSourcesRpc,
@@ -383,12 +386,14 @@ test("queryNotebookRpc encodes noteIds and note:<id> entries using field 4", asy
     });
     const fReqRaw = new URLSearchParams(capturedBody).get("f.req") ?? "";
     const fReq = JSON.parse(fReqRaw) as [null, string];
-    const params = JSON.parse(fReq[1]) as [unknown[], string];
+    const params = JSON.parse(fReq[1]) as unknown[];
     assert.deepEqual(params[0], [
       [["src-1"]],
-      [null, null, null, ["n-1"]],
-      [null, null, null, ["n-2"]],
+      [null, null, null, ["n-1", 2]],
+      [null, null, null, ["n-2", 2]],
     ]);
+    assert.equal(params[4], "cid-1");
+    assert.equal(params[7], "nb-1");
     assert.deepEqual(res.sourceIdsUsed, ["src-1", "note:n-1", "note:n-2"]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1345,6 +1350,157 @@ test("searchNotebooksRpc, NotebookAssistantClient.searchNotebooks fallback, and 
     assert.equal(dl.mimeType, "image/png");
     assert.equal(fs.existsSync(dl.localPaths![0]!), true);
     assert.equal(fs.existsSync(dl.localPaths![1]!), true);
+  } finally {
+    if (prevHome === undefined) {
+      delete process.env.NOTEBOOK_ASSISTANT_HOME;
+    } else {
+      process.env.NOTEBOOK_ASSISTANT_HOME = prevHome;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("chat history RPCs use templateBlock and NotebookAssistantClient.query reuses server chat session", async () => {
+  const prevHome = process.env.NOTEBOOK_ASSISTANT_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nb-chat-history-"));
+  process.env.NOTEBOOK_ASSISTANT_HOME = tmpDir;
+
+  try {
+    const schema = new SchemaRegistry(
+      path.join(tmpDir, "schema-cache.json"),
+      path.join(tmpDir, "schema-overrides.json"),
+    );
+    const wiz: WizBootstrapData = {
+      at: "at-token",
+      buildLabel: "boq_labs-tailwind-frontend_20261130.15_p0",
+      fSid: "123",
+      apiKey: "",
+      serverToken: "",
+      locale: "en",
+      accountIndex: 0,
+      bundleUrls: [],
+      raw: {},
+    };
+
+    const capturedRpc: Record<string, unknown[]> = {};
+    const mockHttp = {
+      async request(url: string, init?: { body?: string }) {
+        const fReqRaw = new URLSearchParams(init?.body ?? "").get("f.req") ?? "";
+        const parsed = JSON.parse(fReqRaw) as unknown[];
+        const rpcMatch = url.match(/rpcids=([^&]+)/);
+        if (rpcMatch) {
+          const rpcId = decodeURIComponent(rpcMatch[1]!);
+          const outer = parsed as Array<Array<[string, string]>>;
+          const rpcParams = JSON.parse(outer[0]![0]![1]) as unknown[];
+          capturedRpc[rpcId] = rpcParams;
+          const payload =
+            rpcId === BASELINE_RPCIDS.GetLastConversationId
+              ? [[["sess-server-1"]]]
+              : rpcId === BASELINE_RPCIDS.GetConversationTurns
+                ? [[["turn-1"]]]
+                : null;
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            text: async () =>
+              `)]}'\n${JSON.stringify([
+                ["wrb.fr", rpcId, JSON.stringify(payload), null, null, null, "generic"],
+              ])}`,
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    } as unknown as BrowserHttpClient;
+
+    const cid = await getLastConversationIdRpc(mockHttp, wiz, schema, "nb-1");
+    assert.equal(cid, "sess-server-1");
+    assert.equal((capturedRpc[BASELINE_RPCIDS.GetLastConversationId]![0] as unknown[])[0], 2);
+    assert.equal(capturedRpc[BASELINE_RPCIDS.GetLastConversationId]![2], "nb-1");
+    assert.equal(capturedRpc[BASELINE_RPCIDS.GetLastConversationId]![3], 20);
+
+    const history = await getChatHistoryRpc(mockHttp, wiz, schema, "nb-1", 15);
+    assert.equal(history.conversationId, "sess-server-1");
+    assert.deepEqual(history.turns, [[["turn-1"]]]);
+    assert.equal((capturedRpc[BASELINE_RPCIDS.GetConversationTurns]![0] as unknown[])[0], 2);
+    assert.equal(capturedRpc[BASELINE_RPCIDS.GetConversationTurns]![3], "sess-server-1");
+    assert.equal(capturedRpc[BASELINE_RPCIDS.GetConversationTurns]![4], 15);
+
+    const del = await deleteChatHistoryRpc(mockHttp, wiz, schema, "nb-1");
+    assert.deepEqual(del, { deleted: true, conversationId: "sess-server-1" });
+    assert.equal((capturedRpc[BASELINE_RPCIDS.DeleteChatHistory]![0] as unknown[])[0], 2);
+    assert.equal(capturedRpc[BASELINE_RPCIDS.DeleteChatHistory]![1], "sess-server-1");
+    assert.equal(capturedRpc[BASELINE_RPCIDS.DeleteChatHistory]![3], true);
+
+    const client = new NotebookAssistantClient();
+    client.importCookies("SAPISID=sapi123; __Secure-1PSID=psid123");
+    let capturedQueryParams: unknown[] = [];
+    (client.http as unknown as { request: BrowserHttpClient["request"] }).request =
+      async (url: string, init?: { body?: string }) => {
+        if (url === "https://notebook.google.com/") {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            text: async () =>
+              `<script>window.WIZ_global_data={"SNlM0e":"at-1","cfb2h":"bl-1","FdrFJe":"1","TuX5cc":"en"};</script>`,
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        if (url.includes(`rpcids=${BASELINE_RPCIDS.GetLastConversationId}`)) {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            text: async () =>
+              `)]}'\n${JSON.stringify([
+                [
+                  "wrb.fr",
+                  BASELINE_RPCIDS.GetLastConversationId,
+                  JSON.stringify([[["sess-server-1"]]]),
+                  null,
+                  null,
+                  null,
+                  "generic",
+                ],
+              ])}`,
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        if (url.includes("GenerateFreeFormStreamed")) {
+          const fReqRaw = new URLSearchParams(init?.body ?? "").get("f.req") ?? "";
+          const outer = JSON.parse(fReqRaw) as [null, string];
+          capturedQueryParams = JSON.parse(outer[1]) as unknown[];
+          const chunk = JSON.stringify([
+            ["wrb.fr", null, JSON.stringify([["Note answer.", null, null, null, [1]]])],
+          ]);
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            text: async () => `)]}'\n${chunk}`,
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      };
+
+    const res = await client.query("nb-1", "Read my note", {
+      noteIds: ["note-9"],
+    });
+    assert.equal(res.conversationId, "sess-server-1");
+    assert.deepEqual(capturedQueryParams[0], [[null, null, null, ["note-9", 2]]]);
+    assert.equal(capturedQueryParams[4], "sess-server-1");
+    assert.equal(capturedQueryParams[7], "nb-1");
   } finally {
     if (prevHome === undefined) {
       delete process.env.NOTEBOOK_ASSISTANT_HOME;

@@ -1485,9 +1485,18 @@ export async function queryNotebookRpc(
   const cid = options.conversationId || randomUUID();
   const sourcesPayload: unknown[] = [
     ...sourceIds.map((id) => [[id]]),
-    ...noteIds.map((id) => [null, null, null, [id]]),
+    ...noteIds.map((id) => [null, null, null, [id, 2]]),
   ];
-  const params = [sourcesPayload, queryText, null, [2, null, [1]], cid];
+  const params = [
+    sourcesPayload,
+    queryText,
+    null,
+    templateBlock(),
+    cid,
+    null,
+    null,
+    notebookId,
+  ];
   const fReq = JSON.stringify([null, JSON.stringify(params)]);
   const bodyParts = [`f.req=${encodeURIComponent(fReq)}`];
   if (wiz.at) bodyParts.push(`at=${encodeURIComponent(wiz.at)}`);
@@ -1613,7 +1622,7 @@ export async function getLastConversationIdRpc(
     wiz,
     schema,
     "GetLastConversationId",
-    [[], null, notebookId, 1],
+    [templateBlock(), null, notebookId, 20],
     { sourcePath: `/notebook/${notebookId}` },
   );
   const candidate = Array.isArray(result)
@@ -1640,7 +1649,7 @@ export async function getChatHistoryRpc(
     wiz,
     schema,
     "GetConversationTurns",
-    [[], null, null, cid, limit],
+    [templateBlock(), null, null, cid, limit],
     { sourcePath: `/notebook/${notebookId}` },
   );
   return { conversationId: cid, turns };
@@ -1659,7 +1668,7 @@ export async function deleteChatHistoryRpc(
     wiz,
     schema,
     "DeleteChatHistory",
-    [[], cid, null, 1],
+    [templateBlock(), cid, null, true],
     { sourcePath: `/notebook/${notebookId}` },
   );
   return { deleted: true, conversationId: cid };

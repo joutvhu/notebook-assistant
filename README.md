@@ -342,7 +342,3 @@ To use a secondary Google account in MCP mode, pass `["mcp", "-a", "1"]` in `arg
 - **Session expired or authentication errors**: Run `notebook-assistant status --rotate`. If that does not restore access, sign in again with `notebook-assistant auth login` (or `auth import`).
 - **Commands stop working after a NotebookLM web update**: Run `notebook-assistant sync-schema` once to refresh settings from `notebook.google.com`.
 - **Update fails on Windows with a file-lock error**: Close any IDE or AI app using `notebook-assistant mcp`, then re-run `npm install -g notebook-assistant`.
-
-## License
-
-MIT
