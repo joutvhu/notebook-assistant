@@ -168,7 +168,10 @@ async function getPageTarget(port: number): Promise<CdpTarget> {
   const list = (await res.json()) as CdpTarget[];
   const page =
     list.find(
-      (t) => t.type === "page" && t.url.includes("notebooklm.google.com"),
+      (t) =>
+        t.type === "page" &&
+        (t.url.includes("notebook.google.com") ||
+          t.url.includes("notebooklm.google.com")),
     ) ?? list.find((t) => t.type === "page");
   if (!page?.webSocketDebuggerUrl) {
     throw new Error("No debuggable page target exposed by browser");
@@ -178,9 +181,9 @@ async function getPageTarget(port: number): Promise<CdpTarget> {
 
 function buildNotebookStartUrl(accountIndex?: number): string {
   if (accountIndex && accountIndex > 0) {
-    return `https://notebooklm.google.com/?authuser=${accountIndex}`;
+    return `https://notebook.google.com/?authuser=${accountIndex}`;
   }
-  return "https://notebooklm.google.com/";
+  return "https://notebook.google.com/";
 }
 
 function isGoogleAuthCookieDomain(rawDomain: string): boolean {
@@ -216,7 +219,7 @@ export async function loginWithBrowser(
 
   options.onStatus?.(
     `Opening clean browser (${path.basename(exe)}) without remote-debugging flags...\n` +
-      "1) Sign in to Google Gemini Notebook (notebooklm.google.com) in the opened window.\n" +
+      "1) Sign in to Google Gemini Notebook (notebook.google.com) in the opened window.\n" +
       "2) Once your notebooks load, CLOSE that browser window to finish cookie capture.",
   );
 
@@ -302,7 +305,7 @@ export async function loginWithBrowser(
     }
 
     throw new Error(
-      "Session cookies were not found in the browser profile. Make sure you completed Google sign-in to notebooklm.google.com before closing the browser window.",
+      "Session cookies were not found in the browser profile. Make sure you completed Google sign-in to notebook.google.com before closing the browser window.",
     );
   } finally {
     client?.close();
@@ -390,7 +393,11 @@ export async function refreshCookiesWithBrowserProfile(
             .catch(() => null);
 
           const st = stateRes?.result?.value;
-          if (st?.host === "notebooklm.google.com" && st.hasSnlm0e) {
+          if (
+            (st?.host === "notebook.google.com" ||
+              st?.host === "notebooklm.google.com") &&
+            st.hasSnlm0e
+          ) {
             await sleep(250);
             const { cookies } = await client.call<{ cookies: StoredCookie[] }>(
               "Network.getAllCookies",

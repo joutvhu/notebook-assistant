@@ -21,7 +21,7 @@ function makeHashToken(
  */
 export function buildGoogleAuthorizationHeader(
   cookies: CookieStore,
-  origin = "https://notebooklm.google.com",
+  origin = "https://notebook.google.com",
   timestampSec = Math.floor(Date.now() / 1000),
 ): string | null {
   const sapisid =

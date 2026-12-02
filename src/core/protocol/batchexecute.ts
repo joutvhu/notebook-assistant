@@ -2,7 +2,7 @@ import { BrowserHttpClient } from "../transport/http-client.js";
 import { SchemaRegistry } from "./schema-sync.js";
 import { AuthRequiredError, WizBootstrapData } from "./wiz-bootstrap.js";
 
-export const NOTEBOOKLM_BASE_URL = "https://notebooklm.google.com";
+export const NOTEBOOKLM_BASE_URL = "https://notebook.google.com";
 
 export class ProtocolDriftError extends Error {
   constructor(message: string) {

@@ -47,7 +47,9 @@ export class BrowserHttpClient {
 
   getDefaultHeaders(targetUrl: string): Record<string, string> {
     const u = new URL(targetUrl);
-    const isNotebookHost = u.hostname === "notebooklm.google.com";
+    const isNotebookHost =
+      u.hostname === "notebook.google.com" ||
+      u.hostname === "notebooklm.google.com";
     const headers: Record<string, string> = {
       "user-agent": this.profile.userAgent,
       "accept-language": "en-US,en;q=0.9,vi;q=0.8",
@@ -61,8 +63,8 @@ export class BrowserHttpClient {
             : '"Windows"',
     };
     if (!isNotebookHost) {
-      headers["origin"] = "https://notebooklm.google.com";
-      headers["referer"] = "https://notebooklm.google.com/";
+      headers["origin"] = "https://notebook.google.com";
+      headers["referer"] = "https://notebook.google.com/";
     }
     return headers;
   }

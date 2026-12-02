@@ -69,7 +69,7 @@ export async function rotateGoogleCookies(
           "content-type": "application/json",
           origin: "https://accounts.google.com",
           referer:
-            "https://accounts.google.com/RotateCookiesPage?og_pid=658&rot=3&origin=https%3A%2F%2Fnotebooklm.google.com&exp_id=0",
+            "https://accounts.google.com/RotateCookiesPage?og_pid=658&rot=3&origin=https%3A%2F%2Fnotebook.google.com&exp_id=0",
         },
         body,
         timeoutMs: 15_000,

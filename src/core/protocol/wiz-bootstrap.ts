@@ -170,8 +170,8 @@ export async function fetchWizBootstrap(
   let keys: WizKeyMap = { ...BASELINE_WIZ_KEYS, ...options.wizKeys };
   const appUrl =
     accountIndex > 0
-      ? `https://notebooklm.google.com/?authuser=${accountIndex}`
-      : "https://notebooklm.google.com/";
+      ? `https://notebook.google.com/?authuser=${accountIndex}`
+      : "https://notebook.google.com/";
 
   const res = await http.request(appUrl, {
     method: "GET",
@@ -216,7 +216,7 @@ export async function fetchWizBootstrap(
       );
     }
     throw new AuthRequiredError(
-      "Could not extract WIZ_global_data from notebooklm.google.com (session may have expired).",
+      "Could not extract WIZ_global_data from notebook.google.com (session may have expired).",
     );
   }
 

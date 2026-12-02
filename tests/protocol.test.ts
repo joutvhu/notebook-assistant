@@ -5,9 +5,13 @@ import path from "node:path";
 import test from "node:test";
 import {
   AuthRequiredError,
+  extractQueryPathFromBundle,
+  extractRpcIdsFromBundle,
   extractSourceIdsFromNotebook,
+  extractWizKeysFromBundle,
   extractWrbFrResult,
   NotebookRpcError,
+  orderBundleUrls,
   parseBatchExecuteChunks,
   parseStreamingQueryResponse,
   parseWizGlobalDataFromHtml,
@@ -120,4 +124,35 @@ test("SchemaRegistry applies schema-overrides.json over baseline RPCs", () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("bundle extractors parse live LabsTailwindUi JS bundle format", () => {
+  const sampleJs = `
+    gNa(a).configure(im(_.ve("SNlM0e")),im(_.ve("S06Grb")));
+    Lga=function(){var a=_.ue(_.ve("cfb2h"),"");return function(){return a}};
+    var iNa=class extends Rn{constructor(){var a=im(_.ve("FdrFJe"));super();this.ua=a}ma(a){this.ua&&a.setParam("f.sid",this.ua)}};
+    var Koc={Eb:"wXbhsf",Hb:_.RA?"/LabsTailwindOrchestrationService.ListRecentlyViewedProjects":void 0};
+    var wFd={Eb:"QDyure",Hb:_.RA?"/LabsTailwindSharingService.ShareProject":void 0};
+    var svc="/google.internal.labs.tailwind.orchestration.v1.LabsTailwindOrchestrationService/GenerateFreeFormStreamed";
+  `;
+  const wizKeys = extractWizKeysFromBundle(sampleJs);
+  assert.equal(wizKeys.at, "SNlM0e");
+  assert.equal(wizKeys.gaiaId, "S06Grb");
+  assert.equal(wizKeys.buildLabel, "cfb2h");
+  assert.equal(wizKeys.fSid, "FdrFJe");
+
+  const rpcs = extractRpcIdsFromBundle(sampleJs);
+  assert.equal(rpcs.ListNotebooks, "wXbhsf");
+  assert.equal(rpcs.ShareNotebook, "QDyure");
+
+  assert.equal(
+    extractQueryPathFromBundle(sampleJs),
+    "/_/LabsTailwindUi/data/google.internal.labs.tailwind.orchestration.v1.LabsTailwindOrchestrationService/GenerateFreeFormStreamed",
+  );
+
+  const ordered = orderBundleUrls([
+    "https://www.gstatic.com/_/mss/boq-labs-tailwind/_/js/k=x/m=Ai5g0d",
+    "https://www.gstatic.com/_/mss/boq-labs-tailwind/_/js/k=x/m=_b",
+  ]);
+  assert.ok(ordered[0]?.endsWith("m=_b"));
 });

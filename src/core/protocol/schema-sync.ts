@@ -163,10 +163,6 @@ export const WIRE_ENUMS = {
   } as Record<string, number>,
 };
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function isLikelyWizKey(k: string | undefined): k is string {
   return Boolean(k && /^[A-Za-z0-9_]{4,16}$/.test(k));
 }
@@ -175,7 +171,7 @@ export function extractWizKeysFromBundle(jsText: string): Partial<WizKeyMap> {
   const out: Partial<WizKeyMap> = {};
 
   const cfgMatch = jsText.match(
-    /\.configure\(_\.[a-zA-Z0-9_$]+\(_\.[a-zA-Z0-9_$]+\("([A-Za-z0-9_]+)"\)\),_\.[a-zA-Z0-9_$]+\(_\.[a-zA-Z0-9_$]+\("([A-Za-z0-9_]+)"\)\)\)/,
+    /\.configure\([a-zA-Z0-9_$.]+\(_\.[a-zA-Z0-9_$]+\("([A-Za-z0-9_]+)"\)\),[a-zA-Z0-9_$.]+\(_\.[a-zA-Z0-9_$]+\("([A-Za-z0-9_]+)"\)\)\)/,
   );
   if (
     cfgMatch &&
@@ -187,42 +183,89 @@ export function extractWizKeysFromBundle(jsText: string): Partial<WizKeyMap> {
     out.gaiaId = cfgMatch[2];
   }
 
-  const blClassMatch = jsText.match(
-    /([a-zA-Z0-9_$]+)=class extends _\.[a-zA-Z0-9_$]+\{constructor\(a\)\{super\(\);this\.buildLabel=a\}[a-zA-Z0-9_$]+\(a\)\{this\.buildLabel&&a\.setParam\("bl",this\.buildLabel\)\}\}/,
+  const blMatch = jsText.match(
+    /_\.[a-zA-Z0-9_$]+\(_\.[a-zA-Z0-9_$]+\("([A-Za-z0-9_]+)"\),""\);return function\(\)\{return [a-z]\}/,
   );
-  if (blClassMatch) {
-    const cls = escapeRegExp(blClassMatch[1]);
-    const blInitMatch = jsText.match(
-      new RegExp(
-        `([a-zA-Z0-9_$]+)=_\\.[a-zA-Z0-9_$]+\\(_\\.[a-zA-Z0-9_$]+\\("([A-Za-z0-9_]+)"\\)\\);\\1&&[a-zA-Z0-9_$]+\\.[a-zA-Z0-9_$]+\\(new ${cls}\\(\\1\\)\\)`,
-      ),
-    );
-    if (blInitMatch) out.buildLabel = blInitMatch[2];
+  if (blMatch && isLikelyWizKey(blMatch[1])) {
+    out.buildLabel = blMatch[1];
   }
 
   const fSidMatch = jsText.match(
-    /constructor\(\)\{var a=_\.[a-zA-Z0-9_$]+\(_\.[a-zA-Z0-9_$]+\("([A-Za-z0-9_]+)"\)\);super\(\);this\.[a-zA-Z0-9_$]+=a\}[a-zA-Z0-9_$]+\(a\)\{this\.[a-zA-Z0-9_$]+&&a\.setParam\("f\.sid",/,
+    /constructor\(\)\{var a=[a-zA-Z0-9_$.]+\(_\.[a-zA-Z0-9_$]+\("([A-Za-z0-9_]+)"\)\);super\(\);this\.[a-zA-Z0-9_$]+=a\}[a-zA-Z0-9_$]+\(a\)\{this\.[a-zA-Z0-9_$]+&&a\.setParam\("f\.sid",/,
   );
-  if (fSidMatch) out.fSid = fSidMatch[1];
+  if (fSidMatch && isLikelyWizKey(fSidMatch[1])) {
+    out.fSid = fSidMatch[1];
+  }
 
   const localeMatch = jsText.match(
     /get languageCode\(\)\{return _\.[a-zA-Z0-9_$]+\(_\.[a-zA-Z0-9_$]+\("([A-Za-z0-9_]+)"\),"en"\)\}/,
   );
-  if (localeMatch) out.locale = localeMatch[1];
+  if (localeMatch && isLikelyWizKey(localeMatch[1])) {
+    out.locale = localeMatch[1];
+  }
 
   return out;
 }
 
-export function extractQueryPathFromBundle(jsText: string): string | null {
-  const m = jsText.match(
+export function extractQueryPathFromBundle(
+  jsText: string,
+  appPrefix = "/_/LabsTailwindUi",
+): string | null {
+  const fullMatch = jsText.match(
     /(\/_\/LabsTailwindUi\/data\/[^"'\s`]*LabsTailwindOrchestrationService\/GenerateFreeFormStreamed)/,
   );
-  return m ? m[1] : null;
+  if (fullMatch) return fullMatch[1];
+
+  const svcMatch = jsText.match(
+    /"\/?(google\.internal\.labs\.tailwind\.orchestration\.[^"]+\/GenerateFreeFormStreamed)"/,
+  );
+  if (svcMatch) {
+    return `${appPrefix.replace(/\/$/, "")}/data/${svcMatch[1]}`;
+  }
+  return null;
 }
+
+const BUNDLE_METHOD_TO_RPC_KEY: Record<string, string> = {
+  ListRecentlyViewedProjects: "ListNotebooks",
+  CreateProject: "CreateNotebook",
+  GetProject: "GetNotebook",
+  DeleteProjects: "DeleteNotebook",
+  MutateProject: "RenameNotebook",
+  GenerateNotebookGuide: "SummarizeNotebook",
+  GeneratePromptSuggestions: "SuggestPrompts",
+  AddSources: "AddSource",
+  LoadSource: "GetSource",
+  DeleteSources: "DeleteSource",
+  RefreshSource: "SyncDriveSource",
+  CheckSourceFreshness: "CheckSourceFreshness",
+  MutateSource: "UpdateSource",
+  GenerateDocumentGuides: "GetSourceGuide",
+  DiscoverSourcesManifold: "StartFastResearch",
+  DiscoverSourcesAsync: "StartDeepResearch",
+  ListDiscoverSourcesJob: "PollResearch",
+  FinishDiscoverSourcesRun: "ImportResearch",
+  CreateArtifact: "StudioGenerate",
+  ListArtifacts: "StudioStatus",
+  DeleteArtifact: "StudioDelete",
+  GetArtifact: "GetInteractiveHtml",
+  UpdateArtifact: "RenameArtifact",
+  ExportToDrive: "ExportArtifact",
+  ActOnSources: "GenerateMindMap",
+  CreateNote: "CreateNote",
+  MutateNote: "UpdateNote",
+  GetNotes: "GetNotes",
+  DeleteNotes: "DeleteNote",
+  ListChatSessions: "GetLastConversationId",
+  ListChatTurns: "GetConversationTurns",
+  DeleteChatTurns: "DeleteChatHistory",
+  ShareProject: "ShareNotebook",
+  GetProjectDetails: "GetShareStatus",
+};
 
 export function extractRpcIdsFromBundle(jsText: string): Record<string, string> {
   const out: Record<string, string> = {};
-  const anchorRegex = /\/LabsTailwindOrchestrationService\.([A-Za-z0-9_]+)/g;
+  const anchorRegex =
+    /\/LabsTailwind(?:Orchestration|Sharing)Service\.([A-Za-z0-9_]+)/g;
   for (const match of jsText.matchAll(anchorRegex)) {
     const method = match[1];
     if (!method) continue;
@@ -236,20 +279,22 @@ export function extractRpcIdsFromBundle(jsText: string): Record<string, string> 
       windowStart + objStart,
       Math.min(jsText.length, idx + 80),
     );
-    const rpcMatch =
-      snippet.match(/\bkc:"([A-Za-z0-9_]{4,10})"/) ??
-      snippet.match(/[a-zA-Z0-9_$]+:"([A-Za-z0-9_]{5,8})",[a-zA-Z0-9_$]+:/);
+    const rpcMatch = snippet.match(
+      /[a-zA-Z0-9_$]+:"([A-Za-z0-9_]{5,8})",[a-zA-Z0-9_$]+:/,
+    );
     if (rpcMatch?.[1]) {
-      out[method] = rpcMatch[1];
+      const mappedKey = BUNDLE_METHOD_TO_RPC_KEY[method] ?? method;
+      out[mappedKey] = rpcMatch[1];
     }
   }
   return out;
 }
 
 export function orderBundleUrls(bundleUrls: string[]): string[] {
+  // Prioritize `m=_b`, which contains LabsTailwindOrchestrationService RPC descriptors.
   return [...bundleUrls].sort((a, b) => {
-    const aScore = a.includes("m=_b") ? 2 : a.includes("LabsTailwindUi") ? 0 : 1;
-    const bScore = b.includes("m=_b") ? 2 : b.includes("LabsTailwindUi") ? 0 : 1;
+    const aScore = a.includes("m=_b") ? 0 : a.includes("LabsTailwindUi") ? 1 : 2;
+    const bScore = b.includes("m=_b") ? 0 : b.includes("LabsTailwindUi") ? 1 : 2;
     return aScore - bScore;
   });
 }
@@ -373,7 +418,12 @@ export class SchemaRegistry {
 
     const mergedRpcIds: Record<string, string> = { ...BASELINE_RPCIDS };
     const mergedWizKeys: WizKeyMap = { ...BASELINE_WIZ_KEYS };
-    let queryPath = BASELINE_QUERY_PATH;
+    const appPrefix =
+      typeof wiz.raw.Im6cmf === "string" && wiz.raw.Im6cmf.startsWith("/_/")
+        ? wiz.raw.Im6cmf
+        : "/_/LabsTailwindUi";
+    const batchExecutePath = `${appPrefix.replace(/\/$/, "")}/data/batchexecute`;
+    let queryPath = `${appPrefix.replace(/\/$/, "")}/data/google.internal.labs.tailwind.orchestration.v1.LabsTailwindOrchestrationService/GenerateFreeFormStreamed`;
     let foundBundleData = false;
 
     for (const url of orderBundleUrls(wiz.bundleUrls).slice(0, 2)) {
@@ -390,7 +440,7 @@ export class SchemaRegistry {
           Object.assign(mergedWizKeys, extractedWiz);
           foundBundleData = true;
         }
-        const extractedQp = extractQueryPathFromBundle(js);
+        const extractedQp = extractQueryPathFromBundle(js, appPrefix);
         if (extractedQp) {
           queryPath = extractedQp;
           foundBundleData = true;
@@ -411,7 +461,7 @@ export class SchemaRegistry {
       source: foundBundleData ? "bundle-sync" : "baseline",
       rpcids: mergedRpcIds,
       wizKeys: mergedWizKeys,
-      batchExecutePath: BASELINE_BATCH_EXECUTE_PATH,
+      batchExecutePath,
       queryPath,
     };
     writeCachedSchema(this.current, this.cachePath);

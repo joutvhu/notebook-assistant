@@ -66,8 +66,8 @@ export async function downloadNotebookMediaUrl(
       method: "GET",
       headers: {
         accept: "*/*",
-        referer: "https://notebooklm.google.com/",
-        origin: "https://notebooklm.google.com",
+        referer: "https://notebook.google.com/",
+        origin: "https://notebook.google.com",
       },
       redirect: "manual",
       timeoutMs,
