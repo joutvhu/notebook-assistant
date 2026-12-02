@@ -28,6 +28,42 @@ test("src/index.ts exports library, CLI, and MCP entrypoints without side effect
   assert.ok(commandNames.includes("notes"));
   assert.ok(commandNames.includes("share"));
   assert.ok(commandNames.includes("mcp"));
+
+  const statusCmd = program.commands.find((c) => c.name() === "status")!;
+  assert.ok(statusCmd.options.some((o) => o.long === "--quota"));
+
+  const nbCmd = program.commands.find((c) => c.name() === "notebooks")!;
+  const nbSubs = nbCmd.commands.map((c) => c.name());
+  assert.ok(nbSubs.includes("search"));
+  assert.ok(nbSubs.includes("copy"));
+  assert.ok(nbSubs.includes("report-suggestions"));
+
+  const srcCmd = program.commands.find((c) => c.name() === "sources")!;
+  const addUrlCmd = srcCmd.commands.find((c) => c.name() === "add-url")!;
+  const addFileCmd = srcCmd.commands.find((c) => c.name() === "add-file")!;
+  assert.equal(addUrlCmd.registeredArguments[1]?.variadic, true);
+  assert.equal(addFileCmd.registeredArguments[1]?.variadic, true);
+
+  const askCmd = program.commands.find((c) => c.name() === "ask")!;
+  assert.ok(askCmd.options.some((o) => o.long === "--save-note"));
+
+  const chatCmd = program.commands.find((c) => c.name() === "chat")!;
+  assert.ok(chatCmd.commands.some((c) => c.name() === "cancel"));
+
+  const resCmd = program.commands.find((c) => c.name() === "research")!;
+  assert.ok(resCmd.commands.some((c) => c.name() === "cancel"));
+  const resImportCmd = resCmd.commands.find((c) => c.name() === "import")!;
+  assert.ok(resImportCmd.options.some((o) => o.long === "--include-summary"));
+
+  const studioCmd = program.commands.find((c) => c.name() === "studio")!;
+  assert.ok(studioCmd.commands.some((c) => c.name() === "choices"));
+  const studioCreateCmd = studioCmd.commands.find((c) => c.name() === "create")!;
+  assert.ok(studioCreateCmd.options.some((o) => o.long === "--note"));
+  assert.ok(studioCreateCmd.options.some((o) => o.long === "--report-type"));
+  assert.ok(studioCreateCmd.options.some((o) => o.long === "--report-description"));
+  assert.ok(studioCreateCmd.options.some((o) => o.long === "--all-images"));
+  const studioDownloadCmd = studioCmd.commands.find((c) => c.name() === "download")!;
+  assert.ok(studioDownloadCmd.options.some((o) => o.long === "--all-images"));
 });
 
 test("getAccountIndex prefers --account over NOTEBOOK_ACCOUNT_INDEX", () => {
@@ -140,7 +176,16 @@ test("MCP stdio server lists all 8 tools and exits cleanly on stdin close", asyn
               description?: string;
             };
             instructions?: string;
-            tools?: Array<{ name: string }>;
+            tools?: Array<{
+              name: string;
+              annotations?: {
+                readOnlyHint?: boolean;
+                destructiveHint?: boolean;
+              };
+              inputSchema?: {
+                properties?: Record<string, unknown>;
+              };
+            }>;
           };
         },
     );
@@ -153,7 +198,8 @@ test("MCP stdio server lists all 8 tools and exits cleanly on stdin close", asyn
   );
 
   const listResp = lines.find((l) => l.id === 2);
-  const toolNames = (listResp?.result?.tools ?? []).map((t) => t.name).sort();
+  const tools = listResp?.result?.tools ?? [];
+  const toolNames = tools.map((t) => t.name).sort();
   assert.deepEqual(toolNames, [
     "notebook_delete",
     "notebook_list",
@@ -164,4 +210,20 @@ test("MCP stdio server lists all 8 tools and exits cleanly on stdin close", asyn
     "notebook_status",
     "notebook_studio",
   ]);
+
+  const byName = new Map(tools.map((t) => [t.name, t]));
+  assert.equal(byName.get("notebook_status")?.annotations?.readOnlyHint, true);
+  assert.equal(byName.get("notebook_list")?.annotations?.readOnlyHint, true);
+  assert.equal(byName.get("notebook_delete")?.annotations?.destructiveHint, true);
+
+  assert.ok("includeQuota" in (byName.get("notebook_status")?.inputSchema?.properties ?? {}));
+  assert.ok("artifactType" in (byName.get("notebook_list")?.inputSchema?.properties ?? {}));
+  assert.ok("urls" in (byName.get("notebook_sources")?.inputSchema?.properties ?? {}));
+  assert.ok("filePaths" in (byName.get("notebook_sources")?.inputSchema?.properties ?? {}));
+  assert.ok("includeSummary" in (byName.get("notebook_research")?.inputSchema?.properties ?? {}));
+  assert.ok("summaryText" in (byName.get("notebook_research")?.inputSchema?.properties ?? {}));
+  assert.ok("noteIds" in (byName.get("notebook_studio")?.inputSchema?.properties ?? {}));
+  assert.ok("reportType" in (byName.get("notebook_studio")?.inputSchema?.properties ?? {}));
+  assert.ok("reportDescription" in (byName.get("notebook_studio")?.inputSchema?.properties ?? {}));
+  assert.ok("allImages" in (byName.get("notebook_studio")?.inputSchema?.properties ?? {}));
 });

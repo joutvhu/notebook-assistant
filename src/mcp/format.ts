@@ -1,6 +1,7 @@
 import type { NotebookAssistantStatus } from "../core/client.js";
 import type {
   NotebookDetail,
+  NotebookSearchResult,
   NotebookSummary,
   QueryResult,
 } from "../core/protocol/notebook-rpc.js";
@@ -30,6 +31,7 @@ export function formatMcpStatus(
           syncedAt: status.schema.syncedAt,
         }
       : null,
+    ...(status.quota ? { quota: status.quota } : {}),
     ...(status.rotation ? { rotation: status.rotation } : {}),
     ...(status.error ? { error: status.error } : {}),
   };
@@ -77,5 +79,31 @@ export function formatMcpQueryResult(res: QueryResult): Record<string, unknown> 
     sourceIdsUsed: res.sourceIdsUsed,
     answer: res.answer,
     ...(res.thinking ? { thinking: res.thinking } : {}),
+    ...(res.citations ? { citations: res.citations } : {}),
+    ...(res.citationMarkers ? { citationMarkers: res.citationMarkers } : {}),
+    ...(res.referencedSourceIds
+      ? { referencedSourceIds: res.referencedSourceIds }
+      : {}),
+  };
+}
+
+export function formatMcpSearchResults(
+  searchResult: NotebookSearchResult,
+): Record<string, unknown> {
+  return {
+    query: searchResult.query,
+    source: searchResult.source,
+    count: searchResult.results.length,
+    totalCount: searchResult.totalCount,
+    results: searchResult.results.map((item) => ({
+      notebookId: item.notebookId,
+      ...(item.alias ? { alias: item.alias } : {}),
+      title: item.title,
+      ...(item.snippet ? { snippet: item.snippet } : {}),
+      ...(item.scope !== undefined ? { scope: item.scope } : {}),
+      ...(item.sourceId ? { sourceId: item.sourceId } : {}),
+      ...(item.sourceTitle ? { sourceTitle: item.sourceTitle } : {}),
+      ...(item.matchType ? { matchType: item.matchType } : {}),
+    })),
   };
 }

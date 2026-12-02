@@ -7,6 +7,7 @@ import {
   formatMcpNotebookDetail,
   formatMcpNotebooksList,
   formatMcpQueryResult,
+  formatMcpSearchResults,
   formatMcpStatus,
 } from "./format.js";
 
@@ -52,12 +53,16 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
     {
       title: "Check Notebook Assistant Status",
       description:
-        "Check authentication status, cookie health, active build label, schema sync summary, and optional cookie rotation test.",
+        "Check authentication status, cookie health, active build label, schema sync summary, optional quota summary, and optional cookie rotation test.",
       inputSchema: {
         testRotate: z
           .boolean()
           .optional()
           .describe("Also call RotateCookies to verify cookie refresh works"),
+        includeQuota: z
+          .boolean()
+          .optional()
+          .describe("Also fetch NotebookLM account quota summary"),
       },
       annotations: {
         readOnlyHint: true,
@@ -66,9 +71,9 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
         openWorldHint: true,
       },
     },
-    async ({ testRotate }) => {
+    async ({ testRotate, includeQuota }) => {
       try {
-        const status = await client.status({ testRotate });
+        const status = await client.status({ testRotate, includeQuota });
         return toJsonResult(formatMcpStatus(status));
       } catch (err) {
         return toToolError(err);
@@ -79,9 +84,9 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
   server.registerTool(
     "notebook_list",
     {
-      title: "List or Inspect Notebooks & Sources",
+      title: "List, Search, or Inspect Notebooks & Sources",
       description:
-        "Read-only NotebookLM inspector. Omit `notebook` and `sourceId` to list all notebooks. Pass `notebook` (UUID or local alias) with optional `view` (`overview` | `summary` | `prompts` | `notes` | `mind_maps` | `studio` | `chat_history` | `share`) to inspect details. Pass `sourceId` with `sourceView` (`guide` | `freshness` | `content`) to inspect a source.",
+        "Read-only NotebookLM inspector. Omit `notebook` and `sourceId` to list all notebooks (or pass `query` to search across notebooks, or `view: 'customization'` with `artifactType` to inspect Studio customization choices). Pass `notebook` (UUID or local alias) with optional `view` (`overview` | `summary` | `prompts` | `report_suggestions` | `customization` | `notes` | `mind_maps` | `studio` | `chat_history` | `share`) to inspect details. Pass `sourceId` with `sourceView` (`guide` | `freshness` | `content`) to inspect a source.",
       inputSchema: {
         notebook: z
           .string()
@@ -93,6 +98,8 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
             "overview",
             "summary",
             "prompts",
+            "report_suggestions",
+            "customization",
             "notes",
             "mind_maps",
             "studio",
@@ -114,14 +121,29 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           .enum(["chat", "quiz", "flashcards"])
           .optional()
           .describe("Surface for `view: 'prompts'` (default: chat)"),
+        artifactType: z
+          .enum([
+            "audio",
+            "report",
+            "video",
+            "flashcards",
+            "quiz",
+            "infographic",
+            "slide_deck",
+            "data_table",
+          ])
+          .optional()
+          .describe("Artifact type for `view: 'customization'`"),
         query: z
           .string()
           .optional()
-          .describe("Optional topic filter for `view: 'prompts'`"),
+          .describe(
+            "Search query across notebooks when `notebook` and `sourceId` are omitted, or optional topic filter for `view: 'prompts'`",
+          ),
         sourceIds: z
           .array(z.string().min(1))
           .optional()
-          .describe("Optional source IDs filter for `view: 'prompts'`"),
+          .describe("Optional source IDs filter for `view: 'prompts'` or `view: 'report_suggestions'`"),
         limit: z
           .number()
           .int()
@@ -143,6 +165,7 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
       sourceId,
       sourceView,
       surface,
+      artifactType,
       query,
       sourceIds,
       limit,
@@ -166,7 +189,20 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           return toJsonResult({ sourceId, guide });
         }
 
+        if (view === "customization") {
+          if (!artifactType) {
+            throw new Error("`artifactType` is required for view='customization'.");
+          }
+          const choices =
+            await client.getArtifactCustomizationChoices(artifactType);
+          return toJsonResult(choices as unknown as Record<string, unknown>);
+        }
+
         if (!notebook) {
+          if (query && query.trim().length > 0) {
+            const searchRes = await client.searchNotebooks(query);
+            return toJsonResult(formatMcpSearchResults(searchRes));
+          }
           const list = await client.listNotebooks();
           return toJsonResult(formatMcpNotebooksList(list));
         }
@@ -187,6 +223,15 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
               query,
             });
             return toJsonResult({ notebook, prompts });
+          }
+          case "report_suggestions": {
+            const suggestions = await client.generateReportSuggestions(
+              notebook,
+              sourceIds,
+            );
+            return toJsonResult(
+              suggestions as unknown as Record<string, unknown>,
+            );
           }
           case "notes": {
             const notes = await client.listNotes(notebook);
@@ -226,13 +271,14 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
   server.registerTool(
     "notebook_manage",
     {
-      title: "Create, Rename, Configure, Note, or Share Notebook",
+      title: "Create, Rename, Copy, Configure, Note, or Share Notebook",
       description:
-        "Non-destructive notebook mutations: create or rename a notebook, assign a local alias, configure chat persona/response length, create/update notes, or configure public/collaborator sharing.",
+        "Non-destructive notebook mutations: create, rename, or copy a notebook, assign a local alias, configure chat persona/response length, create/update notes, or configure public/collaborator sharing.",
       inputSchema: {
         action: z.enum([
           "create_notebook",
           "rename_notebook",
+          "copy_notebook",
           "set_alias",
           "configure_chat",
           "share_public",
@@ -318,6 +364,17 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
               title: args.title,
               renamed: true,
             });
+          }
+          case "copy_notebook": {
+            if (!args.notebook) {
+              throw new Error("`notebook` is required for copy_notebook.");
+            }
+            const copied = await client.copyNotebook(
+              args.notebook,
+              args.title,
+              args.alias,
+            );
+            return toJsonResult(copied);
           }
           case "set_alias": {
             if (!args.notebook || !args.alias) {
@@ -423,6 +480,10 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           .optional()
           .describe("Notebook ID or alias (required for add_* actions)"),
         url: z.string().optional().describe("Web or YouTube URL for `add_url`"),
+        urls: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Multiple Web or YouTube URLs for batched `add_url`"),
         title: z
           .string()
           .optional()
@@ -437,6 +498,10 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           .describe(
             "Local file path for `add_file` (.pdf, images, audio, video, .docx/.pptx/.xlsx/.epub, .txt, .md, code files)",
           ),
+        filePaths: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Multiple local file paths for batched `add_file`"),
         documentId: z
           .string()
           .optional()
@@ -461,8 +526,20 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
       try {
         switch (args.action) {
           case "add_url": {
-            if (!args.notebook || !args.url) {
-              throw new Error("`notebook` and `url` are required for add_url.");
+            if (!args.notebook) {
+              throw new Error("`notebook` is required for add_url.");
+            }
+            if (args.urls && args.urls.length > 0) {
+              const allUrls = [
+                ...(args.url ? [args.url] : []),
+                ...args.urls,
+              ];
+              return toJsonResult(
+                await client.addUrlSources(args.notebook, allUrls),
+              );
+            }
+            if (!args.url) {
+              throw new Error("`url` or `urls` is required for add_url.");
             }
             return toJsonResult(await client.addUrlSource(args.notebook, args.url));
           }
@@ -481,9 +558,21 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
             );
           }
           case "add_file": {
-            if (!args.notebook || !args.filePath) {
+            if (!args.notebook) {
+              throw new Error("`notebook` is required for add_file.");
+            }
+            if (args.filePaths && args.filePaths.length > 0) {
+              const allPaths = [
+                ...(args.filePath ? [args.filePath] : []),
+                ...args.filePaths,
+              ];
+              return toJsonResult(
+                await client.addLocalFileSources(args.notebook, allPaths),
+              );
+            }
+            if (!args.filePath) {
               throw new Error(
-                "`notebook` and `filePath` are required for add_file.",
+                "`filePath` or `filePaths` is required for add_file.",
               );
             }
             return toJsonResult(
@@ -598,10 +687,10 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
     {
       title: "Run Web or Drive Research for New Sources",
       description:
-        "Discover new sources via NotebookLM Fast/Deep Research (`start` -> `poll` -> `import`). Pass `wait: true` (and optional `autoImport: true`) on `start` to poll until completion automatically.",
+        "Discover new sources via NotebookLM Fast/Deep Research (`start` -> `poll` -> `import`, or `cancel`). Pass `wait: true` (and optional `autoImport: true`) on `start` to poll until completion automatically.",
       inputSchema: {
         action: z
-          .enum(["start", "poll", "import"])
+          .enum(["start", "poll", "import", "cancel"])
           .default("start")
           .describe("Research action (default: start)"),
         notebook: z.string().min(1).describe("Notebook ID or local alias"),
@@ -622,10 +711,18 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           .boolean()
           .optional()
           .describe("Automatically import discovered sources when `wait: true`"),
+        includeSummary: z
+          .boolean()
+          .optional()
+          .describe("Also import the Deep Research summary as a text source"),
+        summaryText: z
+          .string()
+          .optional()
+          .describe("Deep Research summary text for `import` when `includeSummary: true`"),
         taskId: z
           .string()
           .optional()
-          .describe("Research task ID (required for `import`)"),
+          .describe("Research task ID (required for `import`, optional for `cancel`)"),
         sources: z
           .array(
             z.object({
@@ -676,6 +773,15 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           );
         }
 
+        if (args.action === "cancel") {
+          return toJsonResult(
+            (await client.cancelResearch(
+              args.notebook,
+              args.taskId,
+            )) as unknown as Record<string, unknown>,
+          );
+        }
+
         if (args.action === "import") {
           if (!args.taskId || !args.sources) {
             throw new Error("`taskId` and `sources` are required for import.");
@@ -691,6 +797,10 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
             args.notebook,
             args.taskId,
             normalized,
+            {
+              includeSummary: args.includeSummary,
+              summaryText: args.summaryText,
+            },
           );
           return toJsonResult({
             notebook: args.notebook,
@@ -707,6 +817,7 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           mode: args.mode,
           wait: args.wait,
           autoImport: args.autoImport,
+          includeSummary: args.includeSummary,
           timeoutMs: args.timeoutMs,
           signal: extra?.signal,
           onProgress: (ev) => sendProgress(ev.message),
@@ -747,7 +858,11 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
         sourceIds: z
           .array(z.string().min(1))
           .optional()
-          .describe("Optional source IDs (defaults to all notebook sources)"),
+          .describe("Optional source IDs (defaults to all notebook sources; also supports `note:<id>`)"),
+        noteIds: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Optional note IDs to include as Studio context"),
         language: z
           .string()
           .optional()
@@ -756,6 +871,14 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           .string()
           .optional()
           .describe("Optional focus prompt / instructions"),
+        reportType: z
+          .string()
+          .optional()
+          .describe("Report template type or title for `type: 'report'`"),
+        reportDescription: z
+          .string()
+          .optional()
+          .describe("Report description or instructions for `type: 'report'`"),
         audioFormat: z
           .enum(["deep_dive", "brief", "critique", "debate"])
           .optional(),
@@ -796,6 +919,10 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
           .boolean()
           .optional()
           .describe("Download completed artifact media/content locally when `wait: true`"),
+        allImages: z
+          .boolean()
+          .optional()
+          .describe("Download all images when an artifact (e.g. slide_deck) has multiple media URLs"),
         outputDir: z
           .string()
           .optional()
@@ -859,6 +986,7 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
               {
                 outputDir: args.outputDir,
                 outputPath: args.outputPath,
+                allImages: args.allImages,
                 timeoutMs: args.timeoutMs,
                 signal: extra?.signal,
               },
@@ -907,8 +1035,11 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
               notebook: args.notebook,
               type: args.type,
               sourceIds: args.sourceIds,
+              noteIds: args.noteIds,
               language: args.language,
               focusPrompt: args.focusPrompt,
+              reportType: args.reportType,
+              reportDescription: args.reportDescription,
               audioFormat: args.audioFormat,
               audioLength: args.audioLength,
               videoStyle: args.videoStyle,
@@ -918,6 +1049,7 @@ export function createNotebookMcpServer(accountIndex = 0): McpServer {
               title: args.title,
               saveMindMap: args.saveMindMap,
               saveMedia: args.saveMedia,
+              allImages: args.allImages,
               outputDir: args.outputDir,
               outputPath: args.outputPath,
               wait: args.wait,
