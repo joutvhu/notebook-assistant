@@ -5,18 +5,23 @@ import path from "node:path";
 import test from "node:test";
 import {
   AuthRequiredError,
+  type BrowserHttpClient,
+  deleteStudioArtifactRpc,
   extractQueryPathFromBundle,
   extractRpcIdsFromBundle,
   extractSourceIdsFromNotebook,
   extractWizKeysFromBundle,
   extractWrbFrResult,
+  importResearchSourcesRpc,
   NotebookRpcError,
   orderBundleUrls,
   parseBatchExecuteChunks,
   parseStreamingQueryResponse,
   parseWizGlobalDataFromHtml,
+  resolveStudioArtifactType,
   resolveWizBootstrapFields,
   SchemaRegistry,
+  type WizBootstrapData,
 } from "../dist/index.js";
 
 test("parseWizGlobalDataFromHtml and resolveWizBootstrapFields extract NotebookLM tokens", () => {
@@ -155,4 +160,104 @@ test("bundle extractors parse live LabsTailwindUi JS bundle format", () => {
     "https://www.gstatic.com/_/mss/boq-labs-tailwind/_/js/k=x/m=_b",
   ]);
   assert.ok(ordered[0]?.endsWith("m=_b"));
+});
+
+test("resolveStudioArtifactType distinguishes flashcards, quiz, and mind_map under type code 4", () => {
+  assert.equal(resolveStudioArtifactType(["a", "Audio", 1, null, 3]), "audio");
+  assert.equal(resolveStudioArtifactType(["r", "Report", 2, null, 3]), "report");
+  assert.equal(
+    resolveStudioArtifactType(["f", "Cards", 4, null, 3, null, null, null, null, ["", [1]]]),
+    "flashcards",
+  );
+  assert.equal(
+    resolveStudioArtifactType(["q", "Quiz", 4, null, 3, null, null, null, null, ["", [2]]]),
+    "quiz",
+  );
+  assert.equal(
+    resolveStudioArtifactType(["m", "Mind Map", 4, null, 3, null, null, null, null, ["", [4]]]),
+    "mind_map",
+  );
+});
+
+test("deleteStudioArtifactRpc sends [[2], artifactId] and importResearchSourcesRpc clarifies error code 9", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nb-rpc-unit-"));
+  try {
+    const schema = new SchemaRegistry(
+      path.join(tmpDir, "schema-cache.json"),
+      path.join(tmpDir, "schema-overrides.json"),
+    );
+    const wiz: WizBootstrapData = {
+      at: "at-token",
+      buildLabel: "boq_labs-tailwind-frontend_20261130.15_p0",
+      fSid: "123",
+      apiKey: "",
+      serverToken: "",
+      locale: "en",
+      accountIndex: 0,
+      bundleUrls: [],
+      raw: {},
+    };
+
+    let capturedBody = "";
+    const okHttp = {
+      async request(_url: string, init?: { body?: string }) {
+        capturedBody = init?.body ?? "";
+        const payload = `)]}'\n${JSON.stringify([
+          ["wrb.fr", "V5N4be", "null", null, null, null, "generic"],
+        ])}`;
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          body: null,
+          text: async () => payload,
+          bytes: async () => new Uint8Array(),
+          dispose: () => {},
+        };
+      },
+    } as unknown as BrowserHttpClient;
+
+    await deleteStudioArtifactRpc(okHttp, wiz, schema, "nb-1", "art-99");
+    const fReqRaw = new URLSearchParams(capturedBody).get("f.req") ?? "";
+    const fReq = JSON.parse(fReqRaw) as Array<Array<[string, string]>>;
+    assert.equal(fReq[0]?.[0]?.[0], "V5N4be");
+    assert.deepEqual(JSON.parse(fReq[0]![0]![1]), [[2], "art-99"]);
+
+    const err9Http = {
+      async request() {
+        const payload = `)]}'\n${JSON.stringify([
+          ["wrb.fr", "LBwxtb", null, null, null, [9], "generic"],
+        ])}`;
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          body: null,
+          text: async () => payload,
+          bytes: async () => new Uint8Array(),
+          dispose: () => {},
+        };
+      },
+    } as unknown as BrowserHttpClient;
+
+    await assert.rejects(
+      () =>
+        importResearchSourcesRpc(err9Http, wiz, schema, "nb-1", "task-1", [
+          {
+            index: 0,
+            url: "https://example.com/blocked",
+            title: "Blocked",
+            description: "",
+            resultType: 1,
+          },
+        ]),
+      (err: unknown) =>
+        err instanceof NotebookRpcError &&
+        err.code === 9 &&
+        /task-1/.test(err.message) &&
+        /unreachable\/blocked/i.test(err.message),
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

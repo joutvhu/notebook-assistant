@@ -4,6 +4,7 @@ import path from "node:path";
 import { BrowserHttpClient } from "../transport/http-client.js";
 import {
   callNotebookRpc,
+  NotebookRpcError,
   NOTEBOOKLM_BASE_URL,
   parseBatchExecuteChunks,
   ProtocolDriftError,
@@ -1135,14 +1136,25 @@ export async function importResearchSourcesRpc(
   }
 
   if (sourceArray.length === 0) return [];
-  const result = await callNotebookRpc(
-    http,
-    wiz,
-    schema,
-    "ImportResearch",
-    [null, [1], taskId, notebookId, sourceArray],
-    { sourcePath: `/notebook/${notebookId}`, timeoutMs: 120_000 },
-  );
+  let result: unknown;
+  try {
+    result = await callNotebookRpc(
+      http,
+      wiz,
+      schema,
+      "ImportResearch",
+      [null, [1], taskId, notebookId, sourceArray],
+      { sourcePath: `/notebook/${notebookId}`, timeoutMs: 120_000 },
+    );
+  } catch (err) {
+    if (err instanceof NotebookRpcError && err.code === 9) {
+      throw new NotebookRpcError(
+        9,
+        `NotebookLM could not import the selected research sources (taskId=${taskId}): the selected URLs may be unreachable/blocked or this research task has already been imported/expired.`,
+      );
+    }
+    throw err;
+  }
 
   const imported: NotebookSourceSummary[] = [];
   if (Array.isArray(result)) {
@@ -1356,6 +1368,31 @@ export async function createStudioArtifactRpc(
   };
 }
 
+export function resolveStudioArtifactType(item: unknown[]): string {
+  const typeCode = typeof item[2] === "number" ? item[2] : 0;
+  if (typeCode === 4) {
+    const optionsBlock = Array.isArray(item[9]) ? item[9] : null;
+    const variantBlock =
+      optionsBlock && Array.isArray(optionsBlock[1]) ? optionsBlock[1] : null;
+    const variant = variantBlock ? variantBlock[0] : undefined;
+    if (variant === WIRE_ENUMS.studioVariant.QUIZ) return "quiz";
+    if (variant === WIRE_ENUMS.studioVariant.INTERACTIVE_MIND_MAP) {
+      return "mind_map";
+    }
+    return "flashcards";
+  }
+
+  const typeMap: Record<number, string> = {
+    1: "audio",
+    2: "report",
+    3: "video",
+    7: "infographic",
+    8: "slide_deck",
+    9: "data_table",
+  };
+  return typeMap[typeCode] ?? "unknown";
+}
+
 export async function pollStudioStatusRpc(
   http: BrowserHttpClient,
   wiz: WizBootstrapData,
@@ -1373,22 +1410,12 @@ export async function pollStudioStatusRpc(
 
   if (!Array.isArray(result) || result.length === 0) return [];
   const list = Array.isArray(result[0]) ? result[0] : result;
-  const typeMap: Record<number, string> = {
-    1: "audio",
-    2: "report",
-    3: "video",
-    4: "flashcards",
-    7: "infographic",
-    8: "slide_deck",
-    9: "data_table",
-  };
 
   const out: StudioArtifactInfo[] = [];
   for (const item of list) {
     if (!Array.isArray(item) || item.length < 5) continue;
     const artifactId = typeof item[0] === "string" ? item[0] : "";
     const title = typeof item[1] === "string" ? item[1] : "";
-    const typeCode = typeof item[2] === "number" ? item[2] : 0;
     const statusCode = item[4];
     const content =
       Array.isArray(item[7]) && typeof item[7][0] === "string"
@@ -1399,7 +1426,7 @@ export async function pollStudioStatusRpc(
     out.push({
       artifactId,
       title,
-      type: typeMap[typeCode] ?? "unknown",
+      type: resolveStudioArtifactType(item),
       status: studioStatusToString(statusCode),
       content,
       mediaUrl,
@@ -1491,7 +1518,7 @@ export async function deleteStudioArtifactRpc(
     wiz,
     schema,
     "StudioDelete",
-    [[2], notebookId, [artifactId]],
+    [[2], artifactId],
     { sourcePath: `/notebook/${notebookId}` },
   );
 }

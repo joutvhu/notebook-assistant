@@ -393,12 +393,18 @@ export class NotebookAssistantClient {
     }
 
     try {
-      const rotation = options.testRotate
-        ? await this.rotateCookies()
-        : undefined;
-      const wiz = await this.ensureBootstrap(true);
+      let rotation: RotateResult | undefined;
+      let wiz: WizBootstrapData;
+      if (options.testRotate) {
+        rotation = await this.rotateCookies();
+        wiz = await this.ensureBootstrap(true);
+      } else {
+        this.invalidateCaches();
+        wiz = await this.withAutoRecovery(async (w) => w);
+      }
       return {
         ...base,
+        cookies: this.cookieStore.summarize(),
         authenticated: true,
         buildLabel: wiz.buildLabel,
         locale: wiz.locale,
@@ -406,6 +412,7 @@ export class NotebookAssistantClient {
         rotation,
       };
     } catch (err) {
+      base.cookies = this.cookieStore.summarize();
       base.error = err instanceof Error ? err.message : String(err);
       return base;
     }
@@ -1076,9 +1083,29 @@ export class NotebookAssistantClient {
 
   async listMindMaps(notebookOrAlias: string): Promise<NoteRecord[]> {
     const id = this.resolveNotebookId(notebookOrAlias);
-    return this.withAutoRecovery((w) =>
-      listNotesRpc(this.http, w, this.schemaRegistry, id, true),
-    );
+    return this.withAutoRecovery(async (w) => {
+      const [noteMindMaps, studioArtifacts] = await Promise.all([
+        listNotesRpc(this.http, w, this.schemaRegistry, id, true),
+        pollStudioStatusRpc(this.http, w, this.schemaRegistry, id).catch(
+          () => [] as StudioArtifactInfo[],
+        ),
+      ]);
+      const byId = new Map<string, NoteRecord>();
+      for (const n of noteMindMaps) {
+        byId.set(n.id, n);
+      }
+      for (const a of studioArtifacts) {
+        if (a.type === "mind_map" && a.artifactId && !byId.has(a.artifactId)) {
+          byId.set(a.artifactId, {
+            id: a.artifactId,
+            title: a.title || "Mind Map",
+            content: a.content,
+            createdAt: null,
+          });
+        }
+      }
+      return [...byId.values()];
+    });
   }
 
   async createNote(notebookOrAlias: string, title: string, content = "") {
