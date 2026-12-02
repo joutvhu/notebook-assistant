@@ -35,12 +35,91 @@ export interface NotebookDetail extends NotebookSummary {
   raw: unknown;
 }
 
+export interface QueryCitationRange {
+  startIndex: number;
+  endIndex: number;
+}
+
+export interface QueryCitation {
+  index: number;
+  text: string;
+  ranges?: QueryCitationRange[];
+  sourceId?: string;
+  url?: string;
+  title?: string;
+  objectId?: string;
+  originType?: string | number;
+  originId?: string;
+}
+
+export interface QueryCitationMarker {
+  startIndex: number;
+  endIndex: number;
+  citationIds: string[];
+}
+
 export interface QueryResult {
   notebookId: string;
   conversationId: string;
   answer: string;
   thinking?: string;
   sourceIdsUsed: string[];
+  citations?: QueryCitation[];
+  citationMarkers?: QueryCitationMarker[];
+  referencedSourceIds?: string[];
+}
+
+export interface NotebookSearchResultItem {
+  notebookId: string;
+  title: string;
+  snippet?: string;
+  scope?: number;
+  sourceId?: string;
+  sourceTitle?: string;
+  alias?: string;
+  matchType?: "remote" | "title" | "alias" | "source";
+}
+
+export interface NotebookSearchResult {
+  query: string;
+  source: "remote" | "local_fallback";
+  results: NotebookSearchResultItem[];
+  totalCount: number;
+  raw?: unknown;
+}
+
+export interface QuotaUsageWindow {
+  windowCode: number;
+  window: "daily" | "monthly" | "unknown";
+  resetAt: string | null;
+  usedPercent: number | null;
+  remainingPercent: number | null;
+}
+
+export interface FeatureQuota {
+  actionCode: number;
+  action: string;
+  allowed: boolean;
+  limit?: number;
+  limitType?: number | string;
+  resetWindow?: string;
+  usedRatio?: number;
+}
+
+export interface QuotaSummary {
+  tierCode: number | null;
+  usageWindows: QuotaUsageWindow[];
+  featureQuotas: FeatureQuota[];
+  raw?: unknown;
+}
+
+export interface ReportSuggestion {
+  title: string;
+  description: string;
+  prompt: string;
+  sourceIds: string[];
+  audience?: string;
+  styleCode?: number;
 }
 
 export interface ResearchDiscoveredSource {
@@ -408,16 +487,34 @@ export async function suggestPromptsRpc(
   );
 }
 
-function extractAddedSourceId(result: unknown): string {
+function extractAddedSources(result: unknown): NotebookSourceSummary[] {
+  const out: NotebookSourceSummary[] = [];
   if (Array.isArray(result) && Array.isArray(result[0])) {
-    const list = result[0] as unknown[];
-    if (list.length > 0 && Array.isArray(list[0])) {
-      const id = (list[0] as unknown[])[0];
-      if (Array.isArray(id) && typeof id[0] === "string") return id[0];
-      if (typeof id === "string") return id;
+    for (const row of result[0] as unknown[]) {
+      if (!Array.isArray(row) || row.length === 0) continue;
+      const idHolder = row[0];
+      const id = Array.isArray(idHolder) ? idHolder[0] : idHolder;
+      if (typeof id === "string" && id) {
+        const title =
+          typeof row[1] === "string" && row[1] ? row[1] : "Untitled";
+        out.push({ id, title });
+      }
     }
   }
-  return "";
+  return out;
+}
+
+function extractAddedSourceId(result: unknown): string {
+  return extractAddedSources(result)[0]?.id ?? "";
+}
+
+function buildUrlSourceData(url: string): unknown[] {
+  const lower = url.toLowerCase();
+  const isYoutube =
+    lower.includes("youtube.com") || lower.includes("youtu.be");
+  return isYoutube
+    ? [null, null, null, null, null, null, null, [url], null, null, 1]
+    : [null, null, [url], null, null, null, null, null, null, null, 1];
 }
 
 export async function addUrlSourceRpc(
@@ -427,12 +524,7 @@ export async function addUrlSourceRpc(
   notebookId: string,
   url: string,
 ): Promise<string> {
-  const lower = url.toLowerCase();
-  const isYoutube =
-    lower.includes("youtube.com") || lower.includes("youtu.be");
-  const sourceData = isYoutube
-    ? [null, null, null, null, null, null, null, [url], null, null, 1]
-    : [null, null, [url], null, null, null, null, null, null, null, 1];
+  const sourceData = buildUrlSourceData(url);
 
   const result = await callNotebookRpc(
     http,
@@ -443,6 +535,27 @@ export async function addUrlSourceRpc(
     { sourcePath: `/notebook/${notebookId}`, timeoutMs: SOURCE_ADD_TIMEOUT_MS },
   );
   return extractAddedSourceId(result);
+}
+
+export async function addUrlSourcesRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  notebookId: string,
+  urls: string[],
+): Promise<NotebookSourceSummary[]> {
+  const cleanUrls = urls.map((u) => u.trim()).filter(Boolean);
+  if (cleanUrls.length === 0) return [];
+  const sourcesData = cleanUrls.map((url) => buildUrlSourceData(url));
+  const result = await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "AddSource",
+    [sourcesData, notebookId, templateBlock()],
+    { sourcePath: `/notebook/${notebookId}`, timeoutMs: SOURCE_ADD_TIMEOUT_MS },
+  );
+  return extractAddedSources(result);
 }
 
 export async function addTextSourceRpc(
@@ -636,7 +749,9 @@ function extractTentativeSourceId(result: unknown): string {
   // r3a parses field 3 (result[2]) -> array of TentativeOrFailedSource rows
   const candidates = Array.isArray(result[2]) ? result[2] : result;
   for (const row of candidates) {
-    if (!Array.isArray(row)) continue;
+    if (!Array.isArray(row) || row[0] === null || row[0] === undefined) {
+      continue;
+    }
     const sourceObj = Array.isArray(row[0]) ? row[0] : row;
     const idHolder = Array.isArray(sourceObj[0]) ? sourceObj[0][0] : sourceObj[0];
     if (typeof idHolder === "string" && idHolder) {
@@ -644,6 +759,25 @@ function extractTentativeSourceId(result: unknown): string {
     }
   }
   return extractAddedSourceId(result);
+}
+
+function formatTentativeFailure(failedEntry: unknown): string {
+  if (typeof failedEntry === "string") return failedEntry;
+  if (!Array.isArray(failedEntry)) return JSON.stringify(failedEntry);
+  const parts: string[] = [];
+  for (const item of failedEntry) {
+    if (typeof item === "string" && item.trim()) {
+      parts.push(item.trim());
+    } else if (typeof item === "number") {
+      parts.push(`code=${item}`);
+    } else if (Array.isArray(item)) {
+      const nested = item
+        .filter((x) => typeof x === "string" || typeof x === "number")
+        .map((x) => String(x));
+      if (nested.length > 0) parts.push(nested.join(": "));
+    }
+  }
+  return parts.length > 0 ? parts.join(" - ") : JSON.stringify(failedEntry);
 }
 
 export async function addTentativeSourcesRpc(
@@ -666,18 +800,30 @@ export async function addTentativeSourcesRpc(
     { sourcePath: `/notebook/${notebookId}`, timeoutMs: SOURCE_ADD_TIMEOUT_MS },
   );
   const sourceIds: string[] = [];
+  const failures: string[] = [];
   if (Array.isArray(result)) {
     const candidates = Array.isArray(result[2]) ? result[2] : result;
     for (const row of candidates) {
       if (!Array.isArray(row)) continue;
+      if (row[0] === null || row[0] === undefined) {
+        if (row[1] !== null && row[1] !== undefined) {
+          failures.push(formatTentativeFailure(row[1]));
+        }
+        continue;
+      }
       const sourceObj = Array.isArray(row[0]) ? row[0] : row;
       const idHolder = Array.isArray(sourceObj[0])
         ? sourceObj[0][0]
         : sourceObj[0];
       if (typeof idHolder === "string" && idHolder) {
         sourceIds.push(idHolder);
+      } else if (row[1] !== null && row[1] !== undefined) {
+        failures.push(formatTentativeFailure(row[1]));
       }
     }
+  }
+  if (failures.length > 0) {
+    throw new Error(`AddTentativeSources failed: ${failures.join("; ")}`);
   }
   if (sourceIds.length === 0) {
     const single = extractTentativeSourceId(result);
@@ -799,6 +945,109 @@ export async function addLocalFileSourceRpc(
 
   const { title, content } = await extractLocalFileText(filePath);
   return addTextSourceRpc(http, wiz, schema, notebookId, title, content);
+}
+
+export async function addLocalFileSourcesRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  notebookId: string,
+  filePaths: string[],
+): Promise<NotebookSourceSummary[]> {
+  if (filePaths.length === 0) return [];
+
+  const nativeItems: Array<{
+    fileName: string;
+    wireSourceType?: number;
+    bytes: Uint8Array;
+  }> = [];
+  const textItems: Array<{ title: string; content: string }> = [];
+
+  for (const filePath of filePaths) {
+    const absPath = path.resolve(filePath);
+    if (!fs.existsSync(absPath)) {
+      throw new Error(`File not found: ${filePath}`);
+    }
+    const ext = path.extname(absPath).toLowerCase();
+    const fileName = path.basename(absPath);
+
+    if (ext in NATIVE_UPLOAD_EXT_WIRE_TYPE) {
+      const bytes = fs.readFileSync(absPath);
+      if (bytes.byteLength === 0) {
+        throw new Error(`File is empty: ${filePath}`);
+      }
+      nativeItems.push({
+        fileName,
+        wireSourceType: NATIVE_UPLOAD_EXT_WIRE_TYPE[ext],
+        bytes,
+      });
+    } else {
+      textItems.push(await extractLocalFileText(filePath));
+    }
+  }
+
+  const added: NotebookSourceSummary[] = [];
+
+  if (nativeItems.length > 0) {
+    const ids = await addTentativeSourcesRpc(
+      http,
+      wiz,
+      schema,
+      notebookId,
+      nativeItems.map((item) => ({
+        name: item.fileName,
+        wireSourceType: item.wireSourceType,
+      })),
+    );
+    if (ids.length !== nativeItems.length) {
+      throw new Error(
+        `AddTentativeSources returned ${ids.length} source ID(s) for ${nativeItems.length} file(s).`,
+      );
+    }
+    for (let i = 0; i < nativeItems.length; i++) {
+      const item = nativeItems[i]!;
+      const sourceId = ids[i]!;
+      await uploadScottyFile(
+        http,
+        notebookId,
+        sourceId,
+        item.fileName,
+        item.bytes,
+        wiz.accountIndex,
+      );
+      added.push({ id: sourceId, title: item.fileName });
+    }
+  }
+
+  if (textItems.length > 0) {
+    const sourcesData = textItems.map((item) => [
+      null,
+      [item.title, item.content],
+      null,
+      2,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      1,
+    ]);
+    const result = await callNotebookRpc(
+      http,
+      wiz,
+      schema,
+      "AddSource",
+      [sourcesData, notebookId, templateBlock()],
+      { sourcePath: `/notebook/${notebookId}`, timeoutMs: SOURCE_ADD_TIMEOUT_MS },
+    );
+    const batchAdded = extractAddedSources(result);
+    if (batchAdded.length > 0) {
+      added.push(...batchAdded);
+    }
+  }
+
+  return added;
 }
 
 function extractStringsFromNestedArray(node: unknown): string | null {
@@ -944,13 +1193,159 @@ export async function syncDriveSourceRpc(
   return null;
 }
 
+function parseCitationsList(rawCitations: unknown): QueryCitation[] {
+  if (!Array.isArray(rawCitations)) return [];
+  const out: QueryCitation[] = [];
+
+  for (let idx = 0; idx < rawCitations.length; idx++) {
+    const entry = rawCitations[idx];
+    if (!Array.isArray(entry)) continue;
+
+    const text = typeof entry[0] === "string" ? entry[0] : "";
+    const ranges: QueryCitationRange[] = [];
+    if (Array.isArray(entry[3])) {
+      for (const r of entry[3]) {
+        if (!Array.isArray(r)) continue;
+        if (r.length >= 3 && typeof r[1] === "number" && typeof r[2] === "number") {
+          ranges.push({ startIndex: r[1], endIndex: r[2] });
+        } else if (
+          r.length === 2 &&
+          typeof r[0] === "number" &&
+          typeof r[1] === "number"
+        ) {
+          ranges.push({ startIndex: r[0], endIndex: r[1] });
+        }
+      }
+    }
+
+    let sourceId: string | undefined;
+    let url: string | undefined;
+    let title: string | undefined;
+    let originType: string | number | undefined;
+    let originId: string | undefined;
+
+    const citationSource = entry[5];
+    if (Array.isArray(citationSource)) {
+      const sourceRev = citationSource[0];
+      if (Array.isArray(sourceRev)) {
+        const sidHolder = sourceRev[0];
+        if (Array.isArray(sidHolder) && typeof sidHolder[0] === "string") {
+          sourceId = sidHolder[0];
+        } else if (typeof sidHolder === "string" && sidHolder) {
+          sourceId = sidHolder;
+        }
+      }
+      const ephemeralWeb = citationSource[1];
+      if (Array.isArray(ephemeralWeb)) {
+        if (typeof ephemeralWeb[0] === "string" && ephemeralWeb[0]) {
+          url = ephemeralWeb[0];
+        }
+        if (typeof ephemeralWeb[1] === "string" && ephemeralWeb[1]) {
+          title = ephemeralWeb[1];
+        }
+      }
+      const knowledgeOrigin = citationSource[2];
+      if (Array.isArray(knowledgeOrigin)) {
+        if (
+          typeof knowledgeOrigin[0] === "string" ||
+          typeof knowledgeOrigin[0] === "number"
+        ) {
+          originType = knowledgeOrigin[0];
+        }
+        if (typeof knowledgeOrigin[1] === "string" && knowledgeOrigin[1]) {
+          originId = knowledgeOrigin[1];
+        }
+      }
+    }
+
+    const rawObjectId = entry[6];
+    const objectId = Array.isArray(rawObjectId)
+      ? typeof rawObjectId[0] === "string"
+        ? rawObjectId[0]
+        : undefined
+      : typeof rawObjectId === "string"
+        ? rawObjectId
+        : undefined;
+
+    if (
+      text ||
+      ranges.length > 0 ||
+      sourceId ||
+      url ||
+      objectId ||
+      originId
+    ) {
+      out.push({
+        index: idx + 1,
+        text,
+        ...(ranges.length > 0 ? { ranges } : {}),
+        ...(sourceId ? { sourceId } : {}),
+        ...(url ? { url } : {}),
+        ...(title ? { title } : {}),
+        ...(objectId ? { objectId } : {}),
+        ...(originType !== undefined ? { originType } : {}),
+        ...(originId ? { originId } : {}),
+      });
+    }
+  }
+
+  return out;
+}
+
+function parseCitationMarkers(rawMarkers: unknown): QueryCitationMarker[] {
+  if (!Array.isArray(rawMarkers)) return [];
+  const out: QueryCitationMarker[] = [];
+
+  for (const entry of rawMarkers) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const span = entry[0];
+    if (
+      !Array.isArray(span) ||
+      typeof span[1] !== "number" ||
+      typeof span[2] !== "number"
+    ) {
+      continue;
+    }
+    const rawIds = Array.isArray(entry[1]) ? entry[1] : [];
+    const citationIds = rawIds
+      .filter((id) => id !== null && id !== undefined)
+      .map((id) => String(id));
+    out.push({
+      startIndex: span[1],
+      endIndex: span[2],
+      citationIds,
+    });
+  }
+
+  return out;
+}
+
+function parseReferencedSourceIds(rawG5a: unknown): string[] {
+  if (!Array.isArray(rawG5a)) return [];
+  const rawList = Array.isArray(rawG5a[0]) ? rawG5a[0] : rawG5a;
+  const ids: string[] = [];
+  for (const entry of rawList) {
+    const sid = Array.isArray(entry) ? entry[0] : entry;
+    if (typeof sid === "string" && sid && !ids.includes(sid)) {
+      ids.push(sid);
+    }
+  }
+  return ids;
+}
+
 export function parseStreamingQueryResponse(rawData: string): {
   answer: string;
   thinking?: string;
+  citations?: QueryCitation[];
+  citationMarkers?: QueryCitationMarker[];
+  referencedSourceIds?: string[];
 } {
   const chunks = parseBatchExecuteChunks(rawData);
   let longestAnswer = "";
   let longestThinking = "";
+  let latestCitations: QueryCitation[] = [];
+  let latestMarkers: QueryCitationMarker[] = [];
+  let latestReferencedSourceIds: string[] = [];
 
   for (const chunk of chunks) {
     if (!Array.isArray(chunk)) continue;
@@ -1012,12 +1407,36 @@ export function parseStreamingQueryResponse(rawData: string): {
       ) {
         longestThinking = firstElem;
       }
+
+      if (innerData.length > 1) {
+        const parsedCitations = parseCitationsList(innerData[1]);
+        if (parsedCitations.length > 0) {
+          latestCitations = parsedCitations;
+        }
+      }
+      if (innerData.length > 2) {
+        const parsedMarkers = parseCitationMarkers(innerData[2]);
+        if (parsedMarkers.length > 0) {
+          latestMarkers = parsedMarkers;
+        }
+      }
+      if (innerData.length > 3) {
+        const parsedRefIds = parseReferencedSourceIds(innerData[3]);
+        if (parsedRefIds.length > 0) {
+          latestReferencedSourceIds = parsedRefIds;
+        }
+      }
     }
   }
 
   return {
     answer: longestAnswer || longestThinking || "No answer received.",
     ...(longestAnswer && longestThinking ? { thinking: longestThinking } : {}),
+    ...(latestCitations.length > 0 ? { citations: latestCitations } : {}),
+    ...(latestMarkers.length > 0 ? { citationMarkers: latestMarkers } : {}),
+    ...(latestReferencedSourceIds.length > 0
+      ? { referencedSourceIds: latestReferencedSourceIds }
+      : {}),
   };
 }
 
@@ -1142,6 +1561,13 @@ export async function queryNotebookRpc(
       ...sourceIds,
       ...noteIds.map((id) => `note:${id}`),
     ],
+    ...(parsed.citations?.length ? { citations: parsed.citations } : {}),
+    ...(parsed.citationMarkers?.length
+      ? { citationMarkers: parsed.citationMarkers }
+      : {}),
+    ...(parsed.referencedSourceIds?.length
+      ? { referencedSourceIds: parsed.referencedSourceIds }
+      : {}),
   };
 }
 
@@ -1387,12 +1813,40 @@ export async function importResearchSourcesRpc(
   notebookId: string,
   taskId: string,
   sources: ResearchDiscoveredSource[],
+  options: { includeSummary?: boolean; summaryText?: string } = {},
 ): Promise<NotebookSourceSummary[]> {
-  if (sources.length === 0) return [];
+  const includeSummary = options.includeSummary === true;
+  if (sources.length === 0 && !(includeSummary && options.summaryText)) {
+    return [];
+  }
   const sourceArray: unknown[] = [];
+  let addedSummary = false;
 
   for (const src of sources) {
-    if (src.resultType === 5 || !src.url) continue;
+    if (src.resultType === 5) {
+      if (includeSummary) {
+        const title = src.title || "Deep Research Summary";
+        const content = options.summaryText || src.description || src.title || "";
+        if (content) {
+          sourceArray.push([
+            null,
+            [title, content],
+            null,
+            2,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            2,
+          ]);
+          addedSummary = true;
+        }
+      }
+      continue;
+    }
+    if (!src.url) continue;
     const title = src.title || "Untitled";
     if (src.resultType === 1) {
       sourceArray.push([
@@ -1448,6 +1902,22 @@ export async function importResearchSourcesRpc(
         ]);
       }
     }
+  }
+
+  if (includeSummary && !addedSummary && options.summaryText) {
+    sourceArray.push([
+      null,
+      ["Deep Research Summary", options.summaryText],
+      null,
+      2,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      2,
+    ]);
   }
 
   if (sourceArray.length === 0) return [];
@@ -1510,8 +1980,11 @@ export async function createStudioArtifactRpc(
       | "slide_deck"
       | "data_table";
     sourceIds: string[];
+    noteIds?: string[];
     language?: string;
     focusPrompt?: string;
+    reportType?: string;
+    reportDescription?: string;
     audioFormat?: "deep_dive" | "brief" | "critique" | "debate";
     audioLength?: "short" | "default" | "long";
     videoStyle?: string;
@@ -1525,11 +1998,29 @@ export async function createStudioArtifactRpc(
   type: string;
   status: string;
 }> {
-  const { notebookId, type, sourceIds } = input;
+  const { notebookId, type } = input;
   const language = input.language ?? "en";
   const focusPrompt = input.focusPrompt ?? "";
-  const sourcesNested = sourceIds.map((sid) => [[sid]]);
-  const sourcesSimple = sourceIds.map((sid) => [sid]);
+
+  const plainSourceIds: string[] = [];
+  const noteIds: string[] = [];
+  for (const sid of input.sourceIds) {
+    if (sid.startsWith("note:")) {
+      const nid = sid.slice(5);
+      if (nid && !noteIds.includes(nid)) noteIds.push(nid);
+    } else if (sid && !plainSourceIds.includes(sid)) {
+      plainSourceIds.push(sid);
+    }
+  }
+  for (const nid of input.noteIds ?? []) {
+    if (nid && !noteIds.includes(nid)) noteIds.push(nid);
+  }
+
+  const sourcesNested: unknown[] = [
+    ...plainSourceIds.map((sid) => [[sid]]),
+    ...noteIds.map((nid) => [null, null, null, null, null, null, [nid, 2]]),
+  ];
+  const sourcesSimple = plainSourceIds.map((sid) => [sid]);
 
   let params: unknown[];
   if (type === "audio") {
@@ -1567,6 +2058,16 @@ export async function createStudioArtifactRpc(
       ],
     ];
   } else if (type === "report") {
+    const reportOptions =
+      input.reportType || input.reportDescription
+        ? [
+            input.reportType || focusPrompt,
+            input.reportDescription ?? null,
+            focusPrompt || null,
+            sourcesSimple,
+            language,
+          ]
+        : [focusPrompt, null, null, sourcesSimple, language];
     params = [
       [2],
       notebookId,
@@ -1577,7 +2078,7 @@ export async function createStudioArtifactRpc(
         sourcesNested,
         null,
         null,
-        [null, [focusPrompt, null, null, sourcesSimple, language]],
+        [null, reportOptions],
       ],
     ];
   } else if (type === "flashcards" || type === "quiz") {
@@ -2315,5 +2816,403 @@ export async function setNotebookUserPermissionRpc(
     email,
     role,
     status: await getShareStatusRpc(http, wiz, schema, notebookId),
+  };
+}
+
+export const QUOTA_ACTION_NAMES: Record<number, string> = {
+  1: "chat",
+  3: "audio_overview",
+  5: "sources_per_notebook",
+  6: "video_overview",
+  7: "report",
+  10: "daily_limit",
+  11: "deep_research",
+  12: "infographic",
+  13: "slide_deck",
+  14: "slides_edit",
+  15: "mind_map",
+  17: "cinematics",
+};
+
+export async function searchNotebooksRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  query: string,
+  options: {
+    scopes?: number[];
+    pageSize?: number;
+    sessionId?: string;
+  } = {},
+): Promise<NotebookSearchResult> {
+  const scopes =
+    options.scopes && options.scopes.length > 0 ? options.scopes : [1];
+  const pageSize = options.pageSize ?? 20;
+  const sessionId = options.sessionId ?? randomUUID();
+
+  const result = await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "BatchSearchNotebooks",
+    [null, query, scopes.map((s) => [s, [pageSize]]), sessionId],
+  );
+
+  let groups: unknown[] = [];
+  if (Array.isArray(result)) {
+    if (typeof result[0] === "number") {
+      groups = [result];
+    } else if (Array.isArray(result[0])) {
+      groups =
+        typeof result[0][0] === "number"
+          ? result
+          : Array.isArray(result[0][0])
+            ? (result[0] as unknown[])
+            : result;
+    } else {
+      groups = result;
+    }
+  }
+
+  const results: NotebookSearchResultItem[] = [];
+  let totalCount = 0;
+
+  for (const group of groups) {
+    if (!Array.isArray(group)) continue;
+    const scope = typeof group[0] === "number" ? group[0] : undefined;
+    const pageBlock = Array.isArray(group[4]) ? group[4] : null;
+    const rows =
+      pageBlock && Array.isArray(pageBlock[0])
+        ? (pageBlock[0] as unknown[])
+        : [];
+    const groupTotal =
+      pageBlock && typeof pageBlock[1] === "number"
+        ? pageBlock[1]
+        : rows.length;
+    totalCount += groupTotal;
+
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue;
+      const notebookId =
+        typeof row[0] === "string"
+          ? row[0]
+          : Array.isArray(row[0]) && typeof row[0][0] === "string"
+            ? row[0][0]
+            : "";
+      if (!notebookId) continue;
+
+      const title =
+        typeof row[1] === "string" && row[1]
+          ? row[1]
+          : Array.isArray(row[0]) && typeof row[0][1] === "string" && row[0][1]
+            ? row[0][1]
+            : "Untitled";
+      const snippet =
+        typeof row[2] === "string" && row[2] ? row[2] : undefined;
+
+      results.push({
+        notebookId,
+        title,
+        ...(snippet ? { snippet } : {}),
+        ...(scope !== undefined ? { scope } : {}),
+        matchType: "remote",
+      });
+    }
+  }
+
+  return {
+    query,
+    source: "remote",
+    results,
+    totalCount: totalCount || results.length,
+    ...(results.length === 0 ? { raw: result } : {}),
+  };
+}
+
+export async function getQuotaSummaryRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+): Promise<QuotaSummary> {
+  const result = await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "ListQuotaSummary",
+    [templateBlock()],
+  );
+
+  if (!Array.isArray(result)) {
+    return {
+      tierCode: null,
+      usageWindows: [],
+      featureQuotas: [],
+      raw: result,
+    };
+  }
+
+  const tierCode = typeof result[0] === "number" ? result[0] : null;
+  const usageWindows: QuotaUsageWindow[] = [];
+  const rawWindows = Array.isArray(result[1]) ? (result[1] as unknown[]) : [];
+  for (const row of rawWindows) {
+    if (!Array.isArray(row)) continue;
+    const windowCode = typeof row[4] === "number" ? row[4] : 0;
+    const window: QuotaUsageWindow["window"] =
+      windowCode === 1 ? "daily" : windowCode === 2 ? "monthly" : "unknown";
+    const resetAt =
+      parseRpcTimestamp(row[5]) ??
+      (typeof row[5] === "number" && row[5] >= 1_000_000_000
+        ? new Date(row[5] * 1000).toISOString()
+        : null);
+    usageWindows.push({
+      windowCode,
+      window,
+      resetAt,
+      usedPercent: typeof row[6] === "number" ? row[6] : null,
+      remainingPercent: typeof row[7] === "number" ? row[7] : null,
+    });
+  }
+
+  const featureQuotas: FeatureQuota[] = [];
+  const rawFeatures = Array.isArray(result[3]) ? (result[3] as unknown[]) : [];
+  for (const row of rawFeatures) {
+    if (!Array.isArray(row)) continue;
+    const actionCode = typeof row[0] === "number" ? row[0] : -1;
+    if (actionCode < 0) continue;
+    const action = QUOTA_ACTION_NAMES[actionCode] ?? `action_${actionCode}`;
+    const resetWindowCode = typeof row[4] === "number" ? row[4] : undefined;
+    const resetWindow =
+      resetWindowCode === 1
+        ? "daily"
+        : resetWindowCode === 2
+          ? "monthly"
+          : resetWindowCode !== undefined
+            ? String(resetWindowCode)
+            : undefined;
+    featureQuotas.push({
+      actionCode,
+      action,
+      allowed: Boolean(row[1]),
+      ...(typeof row[2] === "number" ? { limit: row[2] } : {}),
+      ...(typeof row[3] === "number" || typeof row[3] === "string"
+        ? { limitType: row[3] }
+        : {}),
+      ...(resetWindow !== undefined ? { resetWindow } : {}),
+      ...(typeof row[5] === "number" ? { usedRatio: row[5] } : {}),
+    });
+  }
+
+  return {
+    tierCode,
+    usageWindows,
+    featureQuotas,
+  };
+}
+
+export async function cancelResearchRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  taskId: string,
+  notebookId?: string,
+): Promise<{ cancelled: boolean; taskId: string; notebookId?: string }> {
+  await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "CancelDiscoverSourcesJob",
+    [templateBlock(), null, taskId],
+    notebookId ? { sourcePath: `/notebook/${notebookId}` } : {},
+  );
+  return {
+    cancelled: true,
+    taskId,
+    ...(notebookId ? { notebookId } : {}),
+  };
+}
+
+export async function cancelChatGenerationRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  generationId: string,
+  notebookId?: string,
+): Promise<{ cancelled: boolean; generationId: string }> {
+  await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "CancelGeneration",
+    [null, generationId],
+    notebookId ? { sourcePath: `/notebook/${notebookId}` } : {},
+  );
+  return {
+    cancelled: true,
+    generationId,
+  };
+}
+
+export async function generateReportSuggestionsRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  notebookId: string,
+  sourceIds?: string[],
+): Promise<{
+  notebookId: string;
+  suggestions: ReportSuggestion[];
+  raw?: unknown;
+}> {
+  let ids = sourceIds;
+  if (!ids || ids.length === 0) {
+    const detail = await getNotebookRpc(http, wiz, schema, notebookId);
+    ids = detail.sources.map((s) => s.id);
+  }
+  const result = await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "GenerateReportSuggestions",
+    [templateBlock(), notebookId, ids.map((id) => [id])],
+    { sourcePath: `/notebook/${notebookId}` },
+  );
+
+  const rows: unknown[] =
+    Array.isArray(result) && Array.isArray(result[0])
+      ? Array.isArray(result[0][0])
+        ? (result[0] as unknown[])
+        : result
+      : [];
+
+  const suggestions: ReportSuggestion[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    const title = typeof row[0] === "string" ? row[0] : "";
+    const description = typeof row[1] === "string" ? row[1] : "";
+    const prompt = typeof row[2] === "string" ? row[2] : "";
+    const rowSourceIds = Array.isArray(row[3])
+      ? (row[3] as unknown[])
+          .map((x) =>
+            typeof x === "string"
+              ? x
+              : Array.isArray(x) && typeof x[0] === "string"
+                ? x[0]
+                : "",
+          )
+          .filter(Boolean)
+      : [];
+    const audience =
+      typeof row[4] === "string" && row[4] ? row[4] : undefined;
+    const styleCode = typeof row[5] === "number" ? row[5] : undefined;
+    if (title || description || prompt) {
+      suggestions.push({
+        title,
+        description,
+        prompt,
+        sourceIds: rowSourceIds,
+        ...(audience ? { audience } : {}),
+        ...(styleCode !== undefined ? { styleCode } : {}),
+      });
+    }
+  }
+
+  return {
+    notebookId,
+    suggestions,
+    ...(suggestions.length === 0 ? { raw: result } : {}),
+  };
+}
+
+const ARTIFACT_CUSTOMIZATION_TYPE_CODES: Record<string, number> = {
+  audio: 1,
+  report: 2,
+  video: 3,
+  flashcards: 4,
+  quiz: 4,
+  infographic: 7,
+  slide_deck: 8,
+  data_table: 9,
+};
+
+export async function getArtifactCustomizationChoicesRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  artifactType: string | number,
+): Promise<{
+  artifactType: string;
+  artifactTypeCode: number;
+  choices: unknown;
+}> {
+  const artifactTypeCode =
+    typeof artifactType === "number"
+      ? artifactType
+      : ARTIFACT_CUSTOMIZATION_TYPE_CODES[artifactType];
+  if (artifactTypeCode === undefined || !Number.isFinite(artifactTypeCode)) {
+    throw new Error(
+      `Unsupported artifact type "${String(artifactType)}". Expected one of: ${Object.keys(ARTIFACT_CUSTOMIZATION_TYPE_CODES).join(", ")}, or a numeric type code.`,
+    );
+  }
+
+  const choices = await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "GetArtifactCustomizationChoices",
+    [templateBlock(), null, artifactTypeCode],
+  );
+
+  return {
+    artifactType: String(artifactType),
+    artifactTypeCode,
+    choices,
+  };
+}
+
+export async function copyNotebookRpc(
+  http: BrowserHttpClient,
+  wiz: WizBootstrapData,
+  schema: SchemaRegistry,
+  notebookId: string,
+  newTitle?: string,
+): Promise<{ notebookId: string; title: string; sourceNotebookId: string }> {
+  const result = await callNotebookRpc(
+    http,
+    wiz,
+    schema,
+    "CopyNotebook",
+    [templateBlock(), notebookId, newTitle ?? null],
+    { sourcePath: `/notebook/${notebookId}` },
+  );
+
+  const row =
+    Array.isArray(result) &&
+    Array.isArray(result[0]) &&
+    typeof result[0][2] === "string"
+      ? (result[0] as unknown[])
+      : Array.isArray(result)
+        ? result
+        : null;
+
+  const copiedId =
+    row && typeof row[2] === "string" && row[2]
+      ? row[2]
+      : row && typeof row[0] === "string" && row[0] && row.length < 3
+        ? row[0]
+        : "";
+
+  if (!copiedId) {
+    throw new Error("CopyNotebook did not return a new notebook ID.");
+  }
+
+  const copiedTitle =
+    row && typeof row[0] === "string" && row[0] && row[0] !== copiedId
+      ? row[0]
+      : (newTitle ?? "Copied Notebook");
+
+  return {
+    notebookId: copiedId,
+    title: copiedTitle,
+    sourceNotebookId: notebookId,
   };
 }

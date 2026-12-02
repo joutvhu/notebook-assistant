@@ -56,8 +56,13 @@ export const BASELINE_RPCIDS: Record<string, string> = {
   GetNotebook: "rLM1Ne",
   DeleteNotebook: "WWINqb",
   RenameNotebook: "s0tc2d",
+  CopyNotebook: "te3DCe",
   SummarizeNotebook: "VfAZjd",
   SuggestPrompts: "otmP3b",
+  GenerateReportSuggestions: "ciyUvf",
+  GetArtifactCustomizationChoices: "sqTeoe",
+  ListQuotaSummary: "EylDcb",
+  BatchSearchNotebooks: "MNP1Q",
 
   AddSource: "izAoDd",
   AddTentativeSources: "o4cbdc",
@@ -69,11 +74,13 @@ export const BASELINE_RPCIDS: Record<string, string> = {
   GetSourceGuide: "tr032e",
 
   Query: "Y0vGub",
+  CancelGeneration: "XgrPMd",
 
   StartFastResearch: "Ljjv0c",
   StartDeepResearch: "QA9ei",
   PollResearch: "e3bVqc",
   ImportResearch: "LBwxtb",
+  CancelDiscoverSourcesJob: "Zbrupe",
 
   StudioGenerate: "R7cb6c",
   StudioStatus: "gArtLc",
@@ -232,8 +239,13 @@ const BUNDLE_METHOD_TO_RPC_KEY: Record<string, string> = {
   GetProject: "GetNotebook",
   DeleteProjects: "DeleteNotebook",
   MutateProject: "RenameNotebook",
+  CopyProject: "CopyNotebook",
   GenerateNotebookGuide: "SummarizeNotebook",
   GeneratePromptSuggestions: "SuggestPrompts",
+  GenerateReportSuggestions: "GenerateReportSuggestions",
+  GetArtifactCustomizationChoices: "GetArtifactCustomizationChoices",
+  ListQuotaSummary: "ListQuotaSummary",
+  BatchSearchNotebooks: "BatchSearchNotebooks",
   AddSources: "AddSource",
   LoadSource: "GetSource",
   DeleteSources: "DeleteSource",
@@ -241,10 +253,12 @@ const BUNDLE_METHOD_TO_RPC_KEY: Record<string, string> = {
   CheckSourceFreshness: "CheckSourceFreshness",
   MutateSource: "UpdateSource",
   GenerateDocumentGuides: "GetSourceGuide",
+  CancelGeneration: "CancelGeneration",
   DiscoverSourcesManifold: "StartFastResearch",
   DiscoverSourcesAsync: "StartDeepResearch",
   ListDiscoverSourcesJob: "PollResearch",
   FinishDiscoverSourcesRun: "ImportResearch",
+  CancelDiscoverSourcesJob: "CancelDiscoverSourcesJob",
   CreateArtifact: "StudioGenerate",
   ListArtifacts: "StudioStatus",
   DeleteArtifact: "StudioDelete",
@@ -266,7 +280,7 @@ const BUNDLE_METHOD_TO_RPC_KEY: Record<string, string> = {
 export function extractRpcIdsFromBundle(jsText: string): Record<string, string> {
   const out: Record<string, string> = {};
   const anchorRegex =
-    /\/LabsTailwind(?:Orchestration|Sharing)Service\.([A-Za-z0-9_]+)/g;
+    /\/(?:LabsTailwind(?:Orchestration|Sharing)|Discovery)Service\.([A-Za-z0-9_]+)/g;
   for (const match of jsText.matchAll(anchorRegex)) {
     const method = match[1];
     if (!method) continue;

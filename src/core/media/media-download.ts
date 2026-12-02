@@ -6,6 +6,8 @@ export interface ArtifactDownloadResult {
   localPath: string;
   byteSize: number;
   mimeType: string;
+  localPaths?: string[];
+  downloads?: ArtifactDownloadResult[];
 }
 
 export function inferExtensionFromMime(mimeType: string, artifactType?: string): string {

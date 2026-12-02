@@ -34,10 +34,15 @@ import { ProtocolDriftError } from "./protocol/batchexecute.js";
 import {
   addDriveSourceRpc,
   addLocalFileSourceRpc,
+  addLocalFileSourcesRpc,
   addTextSourceRpc,
   addUrlSourceRpc,
+  addUrlSourcesRpc,
+  cancelChatGenerationRpc,
+  cancelResearchRpc,
   checkSourceFreshnessRpc,
   configureChatRpc,
+  copyNotebookRpc,
   createNoteRpc,
   createNotebookRpc,
   createStudioArtifactRpc,
@@ -48,10 +53,13 @@ import {
   deleteStudioArtifactRpc,
   exportArtifactRpc,
   generateMindMapRpc,
+  generateReportSuggestionsRpc,
   getArtifactContentRpc,
+  getArtifactCustomizationChoicesRpc,
   getChatHistoryRpc,
   getLastConversationIdRpc,
   getNotebookRpc,
+  getQuotaSummaryRpc,
   getShareStatusRpc,
   getSourceContentRpc,
   getSourceGuideRpc,
@@ -59,6 +67,8 @@ import {
   listNotebooksRpc,
   listNotesRpc,
   NotebookDetail,
+  NotebookSearchResult,
+  NotebookSearchResultItem,
   NotebookSourceSummary,
   NotebookSummary,
   NoteRecord,
@@ -66,12 +76,14 @@ import {
   pollStudioStatusRpc,
   queryNotebookRpc,
   QueryResult,
+  QuotaSummary,
   renameArtifactRpc,
   renameNotebookRpc,
   renameSourceRpc,
   ResearchDiscoveredSource,
   ResearchPollResult,
   saveMindMapRpc,
+  searchNotebooksRpc,
   setNotebookPublicRpc,
   setNotebookUserPermissionRpc,
   startResearchRpc,
@@ -125,6 +137,7 @@ export interface NotebookAssistantStatus {
   buildLabel?: string;
   locale?: string;
   schema?: NotebookSchema;
+  quota?: QuotaSummary;
   rotation?: RotateResult;
   error?: string;
 }
@@ -376,7 +389,7 @@ export class NotebookAssistantClient {
   }
 
   async status(
-    options: { testRotate?: boolean } = {},
+    options: { testRotate?: boolean; includeQuota?: boolean } = {},
   ): Promise<NotebookAssistantStatus> {
     const browserProfile = getDefaultBrowserProfile();
     const cookies = this.cookieStore.summarize();
@@ -403,6 +416,14 @@ export class NotebookAssistantClient {
         this.invalidateCaches();
         wiz = await this.withAutoRecovery(async (w) => w);
       }
+      let quota: QuotaSummary | undefined;
+      if (options.includeQuota) {
+        try {
+          quota = await this.getQuota();
+        } catch (err) {
+          if (err instanceof AuthRequiredError) throw err;
+        }
+      }
       return {
         ...base,
         cookies: this.cookieStore.summarize(),
@@ -410,6 +431,7 @@ export class NotebookAssistantClient {
         buildLabel: wiz.buildLabel,
         locale: wiz.locale,
         schema: this.schemaRegistry.getSchema(),
+        ...(quota ? { quota } : {}),
         rotation,
       };
     } catch (err) {
@@ -417,6 +439,12 @@ export class NotebookAssistantClient {
       base.error = err instanceof Error ? err.message : String(err);
       return base;
     }
+  }
+
+  async getQuota(): Promise<QuotaSummary> {
+    return this.withAutoRecovery((w) =>
+      getQuotaSummaryRpc(this.http, w, this.schemaRegistry),
+    );
   }
 
   // --- Notebooks ---
@@ -437,6 +465,72 @@ export class NotebookAssistantClient {
       ...nb,
       ...(aliasMap.has(nb.id) ? { alias: aliasMap.get(nb.id) } : {}),
     }));
+  }
+
+  async searchNotebooks(
+    query: string,
+    options: {
+      scopes?: number[];
+      pageSize?: number;
+      sessionId?: string;
+    } = {},
+  ): Promise<NotebookSearchResult> {
+    let remote: NotebookSearchResult | null = null;
+    try {
+      remote = await this.withAutoRecovery((w) =>
+        searchNotebooksRpc(this.http, w, this.schemaRegistry, query, options),
+      );
+    } catch (err) {
+      if (err instanceof AuthRequiredError) throw err;
+    }
+
+    if (remote && remote.results.length > 0) {
+      const locals = this.localNotebooks.list();
+      const aliasMap = new Map(
+        locals
+          .filter((l) => l.alias)
+          .map((l) => [l.notebookId, l.alias as string]),
+      );
+      const enriched = remote.results.map((item) => ({
+        ...item,
+        ...(aliasMap.has(item.notebookId)
+          ? { alias: aliasMap.get(item.notebookId) }
+          : {}),
+      }));
+      return { ...remote, results: enriched };
+    }
+
+    const notebooks = await this.listNotebooks();
+    const q = query.trim().toLowerCase();
+    const results: NotebookSearchResultItem[] = [];
+    for (const nb of notebooks) {
+      const titleMatch = !q || nb.title.toLowerCase().includes(q);
+      const aliasMatch = Boolean(q && nb.alias?.toLowerCase().includes(q));
+      const matchedSource = q
+        ? nb.sources.find((s) => s.title.toLowerCase().includes(q))
+        : undefined;
+      if (titleMatch || aliasMatch || matchedSource) {
+        results.push({
+          notebookId: nb.id,
+          title: nb.title,
+          ...(nb.alias ? { alias: nb.alias } : {}),
+          ...(matchedSource
+            ? { sourceId: matchedSource.id, sourceTitle: matchedSource.title }
+            : {}),
+          matchType: aliasMatch
+            ? "alias"
+            : titleMatch
+              ? "title"
+              : "source",
+        });
+      }
+    }
+    return {
+      query,
+      source: "local_fallback",
+      results,
+      totalCount: results.length,
+    };
   }
 
   async getNotebook(notebookOrAlias: string): Promise<NotebookDetail & { alias?: string }> {
@@ -477,6 +571,34 @@ export class NotebookAssistantClient {
       renameNotebookRpc(this.http, w, this.schemaRegistry, id, newTitle),
     );
     await this.localNotebooks.upsert({ notebookId: id, title: newTitle });
+  }
+
+  async copyNotebook(
+    notebookOrAlias: string,
+    newTitle?: string,
+    alias?: string,
+  ): Promise<{
+    notebookId: string;
+    title: string;
+    sourceNotebookId: string;
+    alias?: string;
+  }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const copied = await this.withAutoRecovery(
+      (w) => copyNotebookRpc(this.http, w, this.schemaRegistry, id, newTitle),
+      { idempotent: false },
+    );
+    const rec = await this.localNotebooks.upsert({
+      notebookId: copied.notebookId,
+      title: copied.title,
+      alias,
+    });
+    return {
+      notebookId: copied.notebookId,
+      title: copied.title,
+      sourceNotebookId: id,
+      ...(rec.alias ? { alias: rec.alias } : {}),
+    };
   }
 
   async setNotebookAlias(
@@ -525,6 +647,33 @@ export class NotebookAssistantClient {
     );
   }
 
+  async generateReportSuggestions(
+    notebookOrAlias: string,
+    sourceIds?: string[],
+  ) {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    return this.withAutoRecovery((w) =>
+      generateReportSuggestionsRpc(
+        this.http,
+        w,
+        this.schemaRegistry,
+        id,
+        sourceIds,
+      ),
+    );
+  }
+
+  async getArtifactCustomizationChoices(artifactType: string | number) {
+    return this.withAutoRecovery((w) =>
+      getArtifactCustomizationChoicesRpc(
+        this.http,
+        w,
+        this.schemaRegistry,
+        artifactType,
+      ),
+    );
+  }
+
   // --- Sources ---
 
   async addUrlSource(
@@ -537,6 +686,18 @@ export class NotebookAssistantClient {
       { idempotent: false },
     );
     return { notebookId: id, sourceId };
+  }
+
+  async addUrlSources(
+    notebookOrAlias: string,
+    urls: string[],
+  ): Promise<{ notebookId: string; sources: NotebookSourceSummary[] }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const sources = await this.withAutoRecovery(
+      (w) => addUrlSourcesRpc(this.http, w, this.schemaRegistry, id, urls),
+      { idempotent: false },
+    );
+    return { notebookId: id, sources };
   }
 
   async addTextSource(
@@ -564,6 +725,19 @@ export class NotebookAssistantClient {
       { idempotent: false },
     );
     return { notebookId: id, sourceId };
+  }
+
+  async addLocalFileSources(
+    notebookOrAlias: string,
+    filePaths: string[],
+  ): Promise<{ notebookId: string; sources: NotebookSourceSummary[] }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    const sources = await this.withAutoRecovery(
+      (w) =>
+        addLocalFileSourcesRpc(this.http, w, this.schemaRegistry, id, filePaths),
+      { idempotent: false },
+    );
+    return { notebookId: id, sources };
   }
 
   async addDriveSource(
@@ -715,6 +889,26 @@ export class NotebookAssistantClient {
     return res;
   }
 
+  async cancelChatGeneration(
+    generationId: string,
+    notebookOrAlias?: string,
+  ): Promise<{ cancelled: boolean; generationId: string }> {
+    const id = notebookOrAlias
+      ? this.resolveNotebookId(notebookOrAlias)
+      : undefined;
+    return this.withAutoRecovery(
+      (w) =>
+        cancelChatGenerationRpc(
+          this.http,
+          w,
+          this.schemaRegistry,
+          generationId,
+          id,
+        ),
+      { idempotent: false },
+    );
+  }
+
   // --- Research ---
 
   async startResearch(
@@ -725,6 +919,7 @@ export class NotebookAssistantClient {
       mode?: "fast" | "deep";
       wait?: boolean;
       autoImport?: boolean;
+      includeSummary?: boolean;
       timeoutMs?: number;
       signal?: AbortSignal;
       onProgress?: (ev: ProgressEvent) => void;
@@ -764,6 +959,10 @@ export class NotebookAssistantClient {
             id,
             polled.taskId,
             polled.sources,
+            {
+              includeSummary: options.includeSummary,
+              summaryText: polled.summary,
+            },
           );
           return { ...polled, imported };
         }
@@ -785,10 +984,61 @@ export class NotebookAssistantClient {
     );
   }
 
+  async cancelResearch(
+    notebookOrAlias: string,
+    taskId?: string,
+  ): Promise<{
+    cancelled: boolean;
+    notebookId: string;
+    taskId: string | null;
+    message?: string;
+  }> {
+    const id = this.resolveNotebookId(notebookOrAlias);
+    let resolvedTaskId = taskId;
+    if (!resolvedTaskId) {
+      const polled = await this.pollResearch(id);
+      if (!polled.taskId || polled.status === "no_research") {
+        return {
+          cancelled: false,
+          notebookId: id,
+          taskId: null,
+          message: polled.message ?? "No active research found",
+        };
+      }
+      if (polled.status === "completed") {
+        return {
+          cancelled: false,
+          notebookId: id,
+          taskId: polled.taskId,
+          message: "Research job is already completed.",
+        };
+      }
+      resolvedTaskId = polled.taskId;
+    }
+
+    await this.withAutoRecovery(
+      (w) =>
+        cancelResearchRpc(
+          this.http,
+          w,
+          this.schemaRegistry,
+          resolvedTaskId!,
+          id,
+        ),
+      { idempotent: false },
+    );
+    return {
+      cancelled: true,
+      notebookId: id,
+      taskId: resolvedTaskId,
+    };
+  }
+
   async importResearchSources(
     notebookOrAlias: string,
     taskId: string,
     sources: ResearchDiscoveredSource[],
+    options: { includeSummary?: boolean; summaryText?: string } = {},
   ): Promise<NotebookSourceSummary[]> {
     const id = this.resolveNotebookId(notebookOrAlias);
     return this.withAutoRecovery(
@@ -800,6 +1050,7 @@ export class NotebookAssistantClient {
           id,
           taskId,
           sources,
+          options,
         ),
       { idempotent: false },
     );
@@ -820,8 +1071,11 @@ export class NotebookAssistantClient {
       | "data_table"
       | "mind_map";
     sourceIds?: string[];
+    noteIds?: string[];
     language?: string;
     focusPrompt?: string;
+    reportType?: string;
+    reportDescription?: string;
     audioFormat?: "deep_dive" | "brief" | "critique" | "debate";
     audioLength?: "short" | "default" | "long";
     videoStyle?: string;
@@ -831,6 +1085,7 @@ export class NotebookAssistantClient {
     title?: string;
     saveMindMap?: boolean;
     saveMedia?: boolean;
+    allImages?: boolean;
     outputDir?: string;
     outputPath?: string;
     wait?: boolean;
@@ -840,14 +1095,21 @@ export class NotebookAssistantClient {
   }) {
     const id = this.resolveNotebookId(input.notebook);
     let sourceIds = input.sourceIds;
-    if (!sourceIds || sourceIds.length === 0) {
+    if (
+      (!sourceIds || sourceIds.length === 0) &&
+      (!input.noteIds || input.noteIds.length === 0)
+    ) {
       const detail = await this.getNotebook(id);
       sourceIds = detail.sources.map((s) => s.id);
+    } else if (!sourceIds) {
+      sourceIds = [];
     }
 
     if (input.type === "mind_map") {
+      const plainSourceIds = sourceIds.filter((s) => !s.startsWith("note:"));
       const gen = await this.withAutoRecovery(
-        (w) => generateMindMapRpc(this.http, w, this.schemaRegistry, sourceIds!),
+        (w) =>
+          generateMindMapRpc(this.http, w, this.schemaRegistry, plainSourceIds),
         { idempotent: false },
       );
       let saved:
@@ -862,7 +1124,7 @@ export class NotebookAssistantClient {
               this.schemaRegistry,
               id,
               gen.mindMapJson!,
-              sourceIds!,
+              plainSourceIds,
               input.title ?? "Mind Map",
             ),
           { idempotent: false },
@@ -902,6 +1164,9 @@ export class NotebookAssistantClient {
           notebookId: id,
           type: input.type as Exclude<typeof input.type, "mind_map">,
           sourceIds: sourceIds!,
+          noteIds: input.noteIds,
+          reportType: input.reportType,
+          reportDescription: input.reportDescription,
         }),
       { idempotent: false },
     );
@@ -935,10 +1200,16 @@ export class NotebookAssistantClient {
               {
                 outputDir: input.outputDir,
                 outputPath: input.outputPath,
+                allImages: input.allImages,
                 artifact: found,
               },
             );
-            return { ...found, localPath: download.localPath, download };
+            return {
+              ...found,
+              localPath: download.localPath,
+              ...(download.localPaths ? { localPaths: download.localPaths } : {}),
+              download,
+            };
           } catch (dlErr) {
             return {
               ...found,
@@ -960,6 +1231,7 @@ export class NotebookAssistantClient {
     options: {
       outputDir?: string;
       outputPath?: string;
+      allImages?: boolean;
       artifact?: StudioArtifactInfo;
       timeoutMs?: number;
       signal?: AbortSignal;
@@ -993,6 +1265,55 @@ export class NotebookAssistantClient {
         return rawUrl;
       }
     };
+
+    const downloadAllMediaUrls = async (
+      urls: string[],
+    ): Promise<ArtifactDownloadResult> => {
+      const downloads: ArtifactDownloadResult[] = [];
+      const parsedOut = options.outputPath
+        ? path.parse(path.resolve(options.outputPath))
+        : null;
+      const baseDir = parsedOut
+        ? parsedOut.dir
+        : (options.outputDir ?? getDownloadsDir());
+      const baseStem = parsedOut
+        ? parsedOut.name
+        : `${safeName}-${artifactId.slice(0, 8)}`;
+      const explicitExt = parsedOut?.ext ?? "";
+
+      for (let i = 0; i < urls.length; i++) {
+        const idxStr = String(i + 1).padStart(2, "0");
+        const dest = path.join(baseDir, `${baseStem}-${idxStr}${explicitExt}`);
+        const dl = await this.withAutoRecovery(
+          () =>
+            downloadNotebookMediaUrl(
+              this.http,
+              resolveMediaDownloadUrl(urls[i]!),
+              dest,
+              {
+                artifactType: artifact.type,
+                timeoutMs: options.timeoutMs,
+                signal: options.signal,
+              },
+            ),
+          { idempotent: true },
+        );
+        downloads.push(dl);
+      }
+
+      const first = downloads[0]!;
+      return {
+        localPath: first.localPath,
+        byteSize: downloads.reduce((sum, d) => sum + d.byteSize, 0),
+        mimeType: first.mimeType,
+        localPaths: downloads.map((d) => d.localPath),
+        downloads,
+      };
+    };
+
+    if (options.allImages && artifact.mediaUrls && artifact.mediaUrls.length > 1) {
+      return downloadAllMediaUrls(artifact.mediaUrls);
+    }
 
     if (artifact.mediaUrl) {
       const dest =
@@ -1029,6 +1350,13 @@ export class NotebookAssistantClient {
     }
 
     const interactive = await this.getArtifactContent(id, artifactId);
+    if (
+      options.allImages &&
+      interactive.mediaUrls &&
+      interactive.mediaUrls.length > 1
+    ) {
+      return downloadAllMediaUrls(interactive.mediaUrls);
+    }
     if (interactive.mediaUrl) {
       const dest =
         options.outputPath ??

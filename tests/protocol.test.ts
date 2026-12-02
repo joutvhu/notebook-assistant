@@ -5,8 +5,16 @@ import path from "node:path";
 import test from "node:test";
 import {
   addLocalFileSourceRpc,
+  addLocalFileSourcesRpc,
+  addTentativeSourcesRpc,
+  addUrlSourcesRpc,
   AuthRequiredError,
+  BASELINE_RPCIDS,
   type BrowserHttpClient,
+  cancelChatGenerationRpc,
+  cancelResearchRpc,
+  copyNotebookRpc,
+  createStudioArtifactRpc,
   deleteNoteOrMindMapRpc,
   deleteStudioArtifactRpc,
   extractQueryPathFromBundle,
@@ -15,8 +23,12 @@ import {
   extractStudioArtifactPayload,
   extractWizKeysFromBundle,
   extractWrbFrResult,
+  generateReportSuggestionsRpc,
+  getArtifactCustomizationChoicesRpc,
+  getQuotaSummaryRpc,
   getSourceContentRpc,
   importResearchSourcesRpc,
+  NotebookAssistantClient,
   NotebookRpcError,
   orderBundleUrls,
   parseBatchExecuteChunks,
@@ -27,6 +39,7 @@ import {
   resolveStudioArtifactType,
   resolveWizBootstrapFields,
   SchemaRegistry,
+  searchNotebooksRpc,
   type WizBootstrapData,
 } from "../dist/index.js";
 
@@ -657,6 +670,687 @@ test("deleteStudioArtifactRpc sends [[2], artifactId] and importResearchSourcesR
         /unreachable\/blocked/i.test(err.message),
     );
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("extractRpcIdsFromBundle extracts DiscoveryService and CopyProject -> CopyNotebook", () => {
+  assert.equal(BASELINE_RPCIDS.ListQuotaSummary, "EylDcb");
+  assert.equal(BASELINE_RPCIDS.CancelDiscoverSourcesJob, "Zbrupe");
+  assert.equal(BASELINE_RPCIDS.CancelGeneration, "XgrPMd");
+  assert.equal(BASELINE_RPCIDS.GenerateReportSuggestions, "ciyUvf");
+  assert.equal(BASELINE_RPCIDS.GetArtifactCustomizationChoices, "sqTeoe");
+  assert.equal(BASELINE_RPCIDS.CopyNotebook, "te3DCe");
+  assert.equal(BASELINE_RPCIDS.BatchSearchNotebooks, "MNP1Q");
+
+  const sampleJs = `
+    var a1={Eb:"MNP1Q",Hb:_.RA?"/DiscoveryService.BatchSearchNotebooks":void 0};
+    var a2={Eb:"te3DCe",Hb:_.RA?"/LabsTailwindOrchestrationService.CopyProject":void 0};
+    var a3={Eb:"EylDcb",Hb:_.RA?"/LabsTailwindOrchestrationService.ListQuotaSummary":void 0};
+    var a4={Eb:"Zbrupe",Hb:_.RA?"/LabsTailwindOrchestrationService.CancelDiscoverSourcesJob":void 0};
+    var a5={Eb:"XgrPMd",Hb:_.RA?"/LabsTailwindOrchestrationService.CancelGeneration":void 0};
+    var a6={Eb:"ciyUvf",Hb:_.RA?"/LabsTailwindOrchestrationService.GenerateReportSuggestions":void 0};
+    var a7={Eb:"sqTeoe",Hb:_.RA?"/LabsTailwindOrchestrationService.GetArtifactCustomizationChoices":void 0};
+  `;
+  const rpcs = extractRpcIdsFromBundle(sampleJs);
+  assert.equal(rpcs.BatchSearchNotebooks, "MNP1Q");
+  assert.equal(rpcs.CopyNotebook, "te3DCe");
+  assert.equal(rpcs.ListQuotaSummary, "EylDcb");
+  assert.equal(rpcs.CancelDiscoverSourcesJob, "Zbrupe");
+  assert.equal(rpcs.CancelGeneration, "XgrPMd");
+  assert.equal(rpcs.GenerateReportSuggestions, "ciyUvf");
+  assert.equal(rpcs.GetArtifactCustomizationChoices, "sqTeoe");
+});
+
+test("parseStreamingQueryResponse extracts Ms citations, k5a markers, and g5a source IDs", () => {
+  const inner = [
+    ["Grounded answer [1][2].", null, null, null, [1]],
+    [
+      [
+        "Quoted source snippet",
+        null,
+        null,
+        [[null, 0, 15]],
+        null,
+        [[["src-1"], "rev-1"]],
+        ["obj-1"],
+      ],
+      [
+        "Web snippet",
+        null,
+        null,
+        [[null, 16, 20]],
+        null,
+        [null, ["https://example.com/doc", "Example Doc"]],
+        ["obj-2"],
+      ],
+      [
+        "Knowledge snippet",
+        null,
+        null,
+        null,
+        null,
+        [null, null, [2, "ko-99"]],
+        ["obj-3"],
+      ],
+    ],
+    [
+      [[null, 16, 19], ["obj-1"]],
+      [[null, 19, 22], ["obj-2", "obj-3"]],
+    ],
+    [["src-1", "src-2"]],
+  ];
+  const raw = `)]}'\n${JSON.stringify([
+    ["wrb.fr", null, JSON.stringify(inner)],
+  ])}`;
+  const parsed = parseStreamingQueryResponse(raw);
+  assert.equal(parsed.answer, "Grounded answer [1][2].");
+  assert.equal(parsed.citations?.length, 3);
+  assert.deepEqual(parsed.citations?.[0], {
+    index: 1,
+    text: "Quoted source snippet",
+    ranges: [{ startIndex: 0, endIndex: 15 }],
+    sourceId: "src-1",
+    objectId: "obj-1",
+  });
+  assert.equal(parsed.citations?.[1]?.url, "https://example.com/doc");
+  assert.equal(parsed.citations?.[1]?.title, "Example Doc");
+  assert.equal(parsed.citations?.[2]?.originType, 2);
+  assert.equal(parsed.citations?.[2]?.originId, "ko-99");
+  assert.deepEqual(parsed.citationMarkers, [
+    { startIndex: 16, endIndex: 19, citationIds: ["obj-1"] },
+    { startIndex: 19, endIndex: 22, citationIds: ["obj-2", "obj-3"] },
+  ]);
+  assert.deepEqual(parsed.referencedSourceIds, ["src-1", "src-2"]);
+});
+
+test("addUrlSourcesRpc, addLocalFileSourcesRpc, and addTentativeSourcesRpc batch and handle n3a failures", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nb-bulk-src-"));
+  try {
+    const schema = new SchemaRegistry(
+      path.join(tmpDir, "schema-cache.json"),
+      path.join(tmpDir, "schema-overrides.json"),
+    );
+    const wiz: WizBootstrapData = {
+      at: "at-token",
+      buildLabel: "boq_labs-tailwind-frontend_20261130.15_p0",
+      fSid: "123",
+      apiKey: "",
+      serverToken: "",
+      locale: "en",
+      accountIndex: 0,
+      bundleUrls: [],
+      raw: {},
+    };
+
+    const img1 = path.join(tmpDir, "a.png");
+    const img2 = path.join(tmpDir, "b.jpg");
+    const txt1 = path.join(tmpDir, "notes.md");
+    const txt2 = path.join(tmpDir, "code.ts");
+    fs.writeFileSync(img1, Buffer.from([1, 2, 3]));
+    fs.writeFileSync(img2, Buffer.from([4, 5, 6]));
+    fs.writeFileSync(txt1, "# Heading\nBody", "utf8");
+    fs.writeFileSync(txt2, "export const a = 1;", "utf8");
+
+    const calls: Array<{ url: string; body?: string }> = [];
+    let uploadIdx = 0;
+    const mockHttp = {
+      async request(url: string, init?: { body?: unknown }) {
+        calls.push({ url, body: typeof init?.body === "string" ? init.body : undefined });
+        if (url.includes("rpcids=izAoDd")) {
+          const fReq = new URLSearchParams(String(init?.body ?? "")).get("f.req") ?? "";
+          if (fReq.includes("https://example.com/1")) {
+            return {
+              status: 200,
+              ok: true,
+              headers: new Headers(),
+              body: null,
+              text: async () =>
+                `)]}'\n${JSON.stringify([
+                  [
+                    "wrb.fr",
+                    "izAoDd",
+                    JSON.stringify([
+                      [
+                        [["u-1"], "Page 1"],
+                        [["u-2"], "YouTube 2"],
+                      ],
+                    ]),
+                    null,
+                    null,
+                    null,
+                    "generic",
+                  ],
+                ])}`,
+              bytes: async () => new Uint8Array(),
+              dispose: () => {},
+            };
+          }
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            text: async () =>
+              `)]}'\n${JSON.stringify([
+                [
+                  "wrb.fr",
+                  "izAoDd",
+                  JSON.stringify([
+                    [
+                      [["t-1"], "notes.md"],
+                      [["t-2"], "code.ts"],
+                    ],
+                  ]),
+                  null,
+                  null,
+                  null,
+                  "generic",
+                ],
+              ])}`,
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        if (url.includes("rpcids=o4cbdc")) {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            text: async () =>
+              `)]}'\n${JSON.stringify([
+                [
+                  "wrb.fr",
+                  "o4cbdc",
+                  JSON.stringify([
+                    null,
+                    null,
+                    [
+                      [[["n-1"], "a.png"]],
+                      [[["n-2"], "b.jpg"]],
+                    ],
+                  ]),
+                  null,
+                  null,
+                  null,
+                  "generic",
+                ],
+              ])}`,
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        if (url.includes("/upload/_/")) {
+          uploadIdx += 1;
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers({
+              "x-goog-upload-url": `https://notebook.google.com/upload/_/?upload_id=up-${uploadIdx}`,
+            }),
+            body: null,
+            text: async () => "",
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          body: null,
+          text: async () => "ok",
+          bytes: async () => new Uint8Array(),
+          dispose: () => {},
+        };
+      },
+    } as unknown as BrowserHttpClient;
+
+    const urlAdded = await addUrlSourcesRpc(mockHttp, wiz, schema, "nb-1", [
+      "https://example.com/1",
+      "https://youtu.be/abc",
+    ]);
+    assert.deepEqual(urlAdded, [
+      { id: "u-1", title: "Page 1" },
+      { id: "u-2", title: "YouTube 2" },
+    ]);
+
+    const filesAdded = await addLocalFileSourcesRpc(mockHttp, wiz, schema, "nb-1", [
+      img1,
+      txt1,
+      img2,
+      txt2,
+    ]);
+    assert.deepEqual(filesAdded, [
+      { id: "n-1", title: "a.png" },
+      { id: "n-2", title: "b.jpg" },
+      { id: "t-1", title: "notes.md" },
+      { id: "t-2", title: "code.ts" },
+    ]);
+    assert.equal(
+      calls.filter((c) => c.url.includes("rpcids=o4cbdc")).length,
+      1,
+    );
+    assert.equal(
+      calls.filter((c) => c.url.includes("rpcids=izAoDd")).length,
+      2,
+    );
+
+    const failTentativeHttp = {
+      async request() {
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          body: null,
+          text: async () =>
+            `)]}'\n${JSON.stringify([
+              [
+                "wrb.fr",
+                "o4cbdc",
+                JSON.stringify([null, null, [[null, ["bad.png", "UNSUPPORTED_TYPE"]]]]),
+                null,
+                null,
+                null,
+                "generic",
+              ],
+            ])}`,
+          bytes: async () => new Uint8Array(),
+          dispose: () => {},
+        };
+      },
+    } as unknown as BrowserHttpClient;
+    await assert.rejects(
+      () =>
+        addTentativeSourcesRpc(failTentativeHttp, wiz, schema, "nb-1", [
+          { name: "bad.png", wireSourceType: 13 },
+        ]),
+      /AddTentativeSources failed:.*bad\.png.*UNSUPPORTED_TYPE/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("getQuotaSummaryRpc, cancelResearchRpc, cancelChatGenerationRpc, report suggestions, customization choices, and copyNotebookRpc", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nb-new-rpcs-"));
+  try {
+    const schema = new SchemaRegistry(
+      path.join(tmpDir, "schema-cache.json"),
+      path.join(tmpDir, "schema-overrides.json"),
+    );
+    const wiz: WizBootstrapData = {
+      at: "at-token",
+      buildLabel: "boq_labs-tailwind-frontend_20261130.15_p0",
+      fSid: "123",
+      apiKey: "",
+      serverToken: "",
+      locale: "en",
+      accountIndex: 0,
+      bundleUrls: [],
+      raw: {},
+    };
+
+    const seen: Array<{ rpc: string; params: unknown }> = [];
+    const mockHttp = {
+      async request(url: string, init?: { body?: string }) {
+        const rpcid = new URL(url).searchParams.get("rpcids") ?? "";
+        const fReq = new URLSearchParams(init?.body ?? "").get("f.req") ?? "[]";
+        const parsedReq = JSON.parse(fReq) as Array<Array<[string, string]>>;
+        const params = JSON.parse(parsedReq[0]![0]![1]);
+        seen.push({ rpc: rpcid, params });
+
+        let respPayload: unknown = null;
+        if (rpcid === "EylDcb") {
+          respPayload = [
+            2,
+            [[null, null, null, null, 1, [1700000000], 25, 75]],
+            null,
+            [
+              [1, true, 50, 1, 1, 0.25],
+              [11, false, 3, 2, 2, 1],
+            ],
+          ];
+        } else if (rpcid === "ciyUvf") {
+          respPayload = [
+            [
+              [
+                "Executive Brief",
+                "Key takeaways",
+                "Write an executive brief",
+                [["src-1"], "src-2"],
+                "Executives",
+                3,
+              ],
+            ],
+          ];
+        } else if (rpcid === "sqTeoe") {
+          respPayload = [[["Deep Dive", 1], ["Brief", 2]]];
+        } else if (rpcid === "te3DCe") {
+          respPayload = ["Copied Notebook", [], "nb-copy-1"];
+        }
+
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          body: null,
+          text: async () =>
+            `)]}'\n${JSON.stringify([
+              ["wrb.fr", rpcid, JSON.stringify(respPayload), null, null, null, "generic"],
+            ])}`,
+          bytes: async () => new Uint8Array(),
+          dispose: () => {},
+        };
+      },
+    } as unknown as BrowserHttpClient;
+
+    const quota = await getQuotaSummaryRpc(mockHttp, wiz, schema);
+    assert.equal(quota.tierCode, 2);
+    assert.equal(quota.usageWindows[0]?.window, "daily");
+    assert.equal(quota.usageWindows[0]?.usedPercent, 25);
+    assert.equal(quota.usageWindows[0]?.remainingPercent, 75);
+    assert.equal(quota.featureQuotas[0]?.action, "chat");
+    assert.equal(quota.featureQuotas[0]?.allowed, true);
+    assert.equal(quota.featureQuotas[1]?.action, "deep_research");
+    assert.equal(quota.featureQuotas[1]?.allowed, false);
+
+    const resCancel = await cancelResearchRpc(mockHttp, wiz, schema, "task-9", "nb-1");
+    assert.equal(resCancel.cancelled, true);
+    assert.equal((seen.at(-1)?.params as unknown[])[2], "task-9");
+
+    const chatCancel = await cancelChatGenerationRpc(mockHttp, wiz, schema, "gen-42", "nb-1");
+    assert.equal(chatCancel.cancelled, true);
+    assert.deepEqual(seen.at(-1)?.params, [null, "gen-42"]);
+
+    const suggestions = await generateReportSuggestionsRpc(mockHttp, wiz, schema, "nb-1", [
+      "src-1",
+      "src-2",
+    ]);
+    assert.equal(suggestions.suggestions.length, 1);
+    assert.equal(suggestions.suggestions[0]?.title, "Executive Brief");
+    assert.deepEqual(suggestions.suggestions[0]?.sourceIds, ["src-1", "src-2"]);
+    assert.equal(suggestions.suggestions[0]?.audience, "Executives");
+    assert.equal(suggestions.suggestions[0]?.styleCode, 3);
+
+    const choices = await getArtifactCustomizationChoicesRpc(mockHttp, wiz, schema, "audio");
+    assert.equal(choices.artifactTypeCode, 1);
+    assert.ok(Array.isArray(choices.choices));
+
+    const copied = await copyNotebookRpc(mockHttp, wiz, schema, "nb-1", "Copied Notebook");
+    assert.equal(copied.notebookId, "nb-copy-1");
+    assert.equal(copied.title, "Copied Notebook");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("createStudioArtifactRpc encodes noteIds via ked and tailored report options; importResearchSourcesRpc handles resultType 5 summary", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nb-studio-import-"));
+  try {
+    const schema = new SchemaRegistry(
+      path.join(tmpDir, "schema-cache.json"),
+      path.join(tmpDir, "schema-overrides.json"),
+    );
+    const wiz: WizBootstrapData = {
+      at: "at-token",
+      buildLabel: "boq_labs-tailwind-frontend_20261130.15_p0",
+      fSid: "123",
+      apiKey: "",
+      serverToken: "",
+      locale: "en",
+      accountIndex: 0,
+      bundleUrls: [],
+      raw: {},
+    };
+
+    const captured: Record<string, unknown> = {};
+    const mockHttp = {
+      async request(url: string, init?: { body?: string }) {
+        const rpcid = new URL(url).searchParams.get("rpcids") ?? "";
+        const fReq = new URLSearchParams(init?.body ?? "").get("f.req") ?? "[]";
+        const parsedReq = JSON.parse(fReq) as Array<Array<[string, string]>>;
+        captured[rpcid] = JSON.parse(parsedReq[0]![0]![1]);
+
+        const payload =
+          rpcid === "R7cb6c"
+            ? [["art-1", "Briefing Doc", 2, null, 2]]
+            : [[[["src-sum"], "Deep Research Summary"]]];
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          body: null,
+          text: async () =>
+            `)]}'\n${JSON.stringify([
+              ["wrb.fr", rpcid, JSON.stringify(payload), null, null, null, "generic"],
+            ])}`,
+          bytes: async () => new Uint8Array(),
+          dispose: () => {},
+        };
+      },
+    } as unknown as BrowserHttpClient;
+
+    await createStudioArtifactRpc(mockHttp, wiz, schema, {
+      notebookId: "nb-1",
+      type: "report",
+      sourceIds: ["src-1", "note:n-1"],
+      noteIds: ["n-2"],
+      focusPrompt: "Focus on architecture",
+      reportType: "Study Guide",
+      reportDescription: "Comprehensive guide",
+      language: "en",
+    });
+
+    const studioParams = captured.R7cb6c as unknown[];
+    const spec = studioParams[2] as unknown[];
+    assert.deepEqual(spec[3], [
+      [["src-1"]],
+      [null, null, null, null, null, null, ["n-1", 2]],
+      [null, null, null, null, null, null, ["n-2", 2]],
+    ]);
+    assert.deepEqual(spec[6], [
+      null,
+      [
+        "Study Guide",
+        "Comprehensive guide",
+        "Focus on architecture",
+        [["src-1"]],
+        "en",
+      ],
+    ]);
+
+    const imported = await importResearchSourcesRpc(
+      mockHttp,
+      wiz,
+      schema,
+      "nb-1",
+      "task-5",
+      [
+        {
+          index: 0,
+          url: "",
+          title: "Deep Summary",
+          description: "Summary body",
+          resultType: 5,
+        },
+      ],
+      { includeSummary: true },
+    );
+    assert.deepEqual(imported, [{ id: "src-sum", title: "Deep Research Summary" }]);
+    const importParams = captured.LBwxtb as unknown[];
+    assert.deepEqual(importParams[4], [
+      [null, ["Deep Summary", "Summary body"], null, 2, null, null, null, null, null, null, 2],
+    ]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("searchNotebooksRpc, NotebookAssistantClient.searchNotebooks fallback, and multi-image downloadStudioArtifact", async () => {
+  const prevHome = process.env.NOTEBOOK_ASSISTANT_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nb-client-new-"));
+  process.env.NOTEBOOK_ASSISTANT_HOME = tmpDir;
+
+  try {
+    const schema = new SchemaRegistry(
+      path.join(tmpDir, "schema-cache.json"),
+      path.join(tmpDir, "schema-overrides.json"),
+    );
+    const wiz: WizBootstrapData = {
+      at: "at-token",
+      buildLabel: "boq_labs-tailwind-frontend_20261130.15_p0",
+      fSid: "123",
+      apiKey: "",
+      serverToken: "",
+      locale: "en",
+      accountIndex: 0,
+      bundleUrls: [],
+      raw: {},
+    };
+
+    const remoteHttp = {
+      async request() {
+        const resp = [
+          [
+            1,
+            null,
+            null,
+            null,
+            [[["nb-99", "AI Systems", "Matched snippet"]], 1, null],
+          ],
+        ];
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          body: null,
+          text: async () =>
+            `)]}'\n${JSON.stringify([
+              ["wrb.fr", "MNP1Q", JSON.stringify(resp), null, null, null, "generic"],
+            ])}`,
+          bytes: async () => new Uint8Array(),
+          dispose: () => {},
+        };
+      },
+    } as unknown as BrowserHttpClient;
+
+    const remoteSearch = await searchNotebooksRpc(remoteHttp, wiz, schema, "AI");
+    assert.equal(remoteSearch.source, "remote");
+    assert.equal(remoteSearch.results[0]?.notebookId, "nb-99");
+    assert.equal(remoteSearch.results[0]?.title, "AI Systems");
+    assert.equal(remoteSearch.results[0]?.snippet, "Matched snippet");
+
+    const client = new NotebookAssistantClient();
+    client.importCookies("SAPISID=sapi123; __Secure-1PSID=psid123");
+    await client.localNotebooks.upsert({
+      notebookId: "nb-2",
+      title: "Backend Notes",
+      alias: "search-alias",
+    });
+
+    (client.http as unknown as { request: BrowserHttpClient["request"] }).request =
+      async (url: string) => {
+        if (url === "https://notebook.google.com/") {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            text: async () =>
+              `<script>window.WIZ_global_data={"SNlM0e":"at-1","cfb2h":"bl-1","FdrFJe":"1","TuX5cc":"en"};</script>`,
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        if (url.includes("rpcids=MNP1Q")) {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            text: async () =>
+              `)]}'\n${JSON.stringify([
+                ["wrb.fr", "MNP1Q", null, null, null, [3], "generic"],
+              ])}`,
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        if (url.includes("rpcids=wXbhsf")) {
+          const nbs = [
+            [
+              ["Architecture", [[["src-1"], "API Spec"]], "nb-1"],
+              ["Backend Notes", [[["src-2"], "Distributed Lock"]], "nb-2"],
+            ],
+          ];
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            text: async () =>
+              `)]}'\n${JSON.stringify([
+                ["wrb.fr", "wXbhsf", JSON.stringify(nbs), null, null, null, "generic"],
+              ])}`,
+            bytes: async () => new Uint8Array(),
+            dispose: () => {},
+          };
+        }
+        if (url.startsWith("https://lh3.googleusercontent.com/slide")) {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers({ "content-type": "image/png" }),
+            body: null,
+            text: async () => "",
+            bytes: async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+            dispose: () => {},
+          };
+        }
+        throw new Error(`Unexpected URL in mock: ${url}`);
+      };
+
+    const fallbackBySource = await client.searchNotebooks("Distributed Lock");
+    assert.equal(fallbackBySource.source, "local_fallback");
+    assert.equal(fallbackBySource.results.length, 1);
+    assert.equal(fallbackBySource.results[0]?.notebookId, "nb-2");
+    assert.equal(fallbackBySource.results[0]?.matchType, "source");
+    assert.equal(fallbackBySource.results[0]?.alias, "search-alias");
+
+    const fallbackByAlias = await client.searchNotebooks("search-alias");
+    assert.equal(fallbackByAlias.results[0]?.matchType, "alias");
+
+    const outDir = path.join(tmpDir, "dl");
+    const dl = await client.downloadStudioArtifact("nb-1", "art-slides-1", {
+      outputDir: outDir,
+      allImages: true,
+      artifact: {
+        artifactId: "art-slides-1",
+        title: "Deck",
+        type: "slide_deck",
+        status: "completed",
+        content: null,
+        mediaUrl: "https://lh3.googleusercontent.com/slide1",
+        mediaUrls: [
+          "https://lh3.googleusercontent.com/slide1",
+          "https://lh3.googleusercontent.com/slide2",
+        ],
+      },
+    });
+    assert.equal(dl.localPaths?.length, 2);
+    assert.equal(dl.localPath, dl.localPaths?.[0]);
+    assert.equal(dl.byteSize, 8);
+    assert.equal(dl.mimeType, "image/png");
+    assert.equal(fs.existsSync(dl.localPaths![0]!), true);
+    assert.equal(fs.existsSync(dl.localPaths![1]!), true);
+  } finally {
+    if (prevHome === undefined) {
+      delete process.env.NOTEBOOK_ASSISTANT_HOME;
+    } else {
+      process.env.NOTEBOOK_ASSISTANT_HOME = prevHome;
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
