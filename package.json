@@ -1,6 +1,6 @@
 {
   "name": "notebook-assistant",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "description": "Browser-free CLI and MCP server for Google Gemini Notebook (NotebookLM): notebooks, sources, grounded Q&A, deep research, studio artifacts, and notes.",
   "type": "module",
   "main": "dist/index.js",
